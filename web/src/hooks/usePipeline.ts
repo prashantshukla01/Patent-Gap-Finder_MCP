@@ -42,7 +42,7 @@ export function usePipeline(): UsePipelineReturn {
     try {
       // Step 1: Parse paper
       setStep("parsing")
-      const parsed = await parsePaper(source, true)
+      const parsed = await parsePaper(source)
       const sid = parsed.session_id
       setSessionId(sid)
       detail("parsing", `${parsed.claims_extracted} claims extracted`)

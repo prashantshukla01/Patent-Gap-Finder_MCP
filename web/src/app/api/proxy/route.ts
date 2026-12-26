@@ -3,6 +3,19 @@ import { NextRequest, NextResponse } from "next/server"
 const MCP_URL = process.env.MCP_URL ?? "http://localhost:8000"
 const API_KEY = process.env.MCP_API_KEY ?? ""
 
+// Only the tools the web UI uses. Anyone who can open the site can call these.
+const ALLOWED_TOOLS = new Set([
+  "parse_paper",
+  "classify_ipc",
+  "search_prior_art",
+  "get_search_status",
+  "map_landscape",
+  "find_whitespace",
+  "draft_claims",
+  "export_report",
+  "get_session",
+])
+
 /**
  * API proxy that forwards requests to the MCP HTTP server.
  * Keeps the API key server-side so it is never exposed to the browser.
@@ -24,6 +37,13 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    if (!ALLOWED_TOOLS.has(tool)) {
+      return NextResponse.json(
+        { error: "Tool not available", message: `Tool not available: ${tool}` },
+        { status: 403 },
+      )
+    }
+
     const mcpBody = {
       jsonrpc: "2.0",
       id: crypto.randomUUID(),
@@ -33,6 +53,7 @@ export async function POST(request: NextRequest) {
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
     }
     if (API_KEY) {
       headers["Authorization"] = `Bearer ${API_KEY}`
