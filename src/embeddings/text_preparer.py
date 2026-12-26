@@ -1,7 +1,7 @@
-"""Text preparation for embedding — cleaning, truncation, field prefixing.
+"""Text preparation for embedding — cleaning and truncation.
 
-Prepares patent abstracts and research claims for sentence-transformers
-encoding with field-specific prefixes for better semantic disambiguation.
+Patents and claims get no "patent abstract:"-style prefix: the model was not
+trained with one, and it only makes unrelated texts look alike.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from db.models import ExtractedClaim, PatentRecord
 
-MAX_TEXT_LENGTH = 512
+# The model reads at most 256 tokens, which is roughly this many characters
+MAX_TEXT_LENGTH = 1500
 
 
 def clean_text(text: str) -> str:
@@ -48,7 +49,7 @@ def clean_text(text: str) -> str:
 def prepare_patent_text(patent) -> str:
     """Prepare a patent for embedding.
 
-    Combines title + abstract with 'patent abstract:' prefix.
+    Combines title + abstract.
     Truncates to MAX_TEXT_LENGTH characters.
     """
     title = getattr(patent, "title", "") or ""
@@ -56,20 +57,16 @@ def prepare_patent_text(patent) -> str:
 
     combined = f"{title}. {abstract}".strip()
     cleaned = clean_text(combined)
-    truncated = cleaned[:MAX_TEXT_LENGTH]
-
-    return f"patent abstract: {truncated}"
+    return cleaned[:MAX_TEXT_LENGTH]
 
 
 def prepare_claim_text(claim) -> str:
     """Prepare a claim for embedding.
 
-    Prefixes with 'research claim:' for semantic disambiguation.
     Claims are already concise — no truncation needed.
     """
     text = getattr(claim, "claim_text", "") or ""
-    cleaned = clean_text(text)
-    return f"research claim: {cleaned}"
+    return clean_text(text)
 
 
 def batch_prepare_patents(patents: list) -> list[str]:

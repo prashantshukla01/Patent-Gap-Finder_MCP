@@ -45,7 +45,7 @@ class TestRunClustering:
         mock_instance.probabilities_ = np.ones(60)
         mock_hdbscan.HDBSCAN.return_value = mock_instance
 
-        with patch.dict("sys.modules", {"hdbscan": mock_hdbscan}):
+        with patch("hdbscan.HDBSCAN", mock_hdbscan.HDBSCAN):
             embeddings = np.random.rand(60, 384).astype(np.float32)
             labels, probabilities, params = run_clustering(embeddings)
 
@@ -64,26 +64,38 @@ class TestRunClustering:
         with pytest.raises(AssertionError, match="Wrong embedding dimension"):
             run_clustering(embeddings)
 
-    def test_fallback_when_all_noise(self):
-        """When HDBSCAN returns all noise, it retries with lower min_cluster_size."""
+    @staticmethod
+    def _topics(n_topics, size, spread, seed=0):
+        """Unit vectors around random topic directions, like real embeddings."""
+        rng = np.random.default_rng(seed)
+        centers = rng.normal(size=(n_topics, 384))
+        points = np.repeat(centers, size, axis=0) + spread * rng.normal(size=(n_topics * size, 384))
+        return (points / np.linalg.norm(points, axis=1, keepdims=True)).astype(np.float32)
+
+    def test_finds_topics_in_noisy_high_dimensional_data(self):
+        from sklearn.metrics import adjusted_rand_score
+
+        labels, _, params = run_clustering(self._topics(5, 20, spread=1.5))
+        assert params["method"] == "hdbscan"
+        assert adjusted_rand_score(np.repeat(range(5), 20), labels) > 0.9
+
+    def test_falls_back_when_all_noise(self):
         mock_hdbscan = MagicMock()
-        mock_instance_0 = MagicMock()
-        mock_instance_0.fit_predict.return_value = np.full(15, -1)
-        mock_instance_0.probabilities_ = np.zeros(15)
+        mock_hdbscan.HDBSCAN.return_value.fit_predict.return_value = np.full(30, -1)
+        with patch("hdbscan.HDBSCAN", mock_hdbscan.HDBSCAN):
+            labels, probs, params = run_clustering(self._topics(3, 10, spread=0.5))
+        assert params == {"method": "hierarchical", "n_clusters": 3}
+        assert labels.shape == probs.shape == (30,)
+        assert all(len(set(labels[i:i + 10])) == 1 for i in (0, 10, 20))
 
-        mock_instance_1 = MagicMock()
-        mock_instance_1.fit_predict.return_value = np.array([0] * 5 + [1] * 5 + [-1] * 5)
-        mock_instance_1.probabilities_ = np.ones(15)
+    @pytest.mark.parametrize("n", [5, 6, 9])
+    def test_very_small_sets_do_not_crash(self, n):
+        labels, _, _ = run_clustering(self._topics(1, n, spread=2.0))
+        assert len(set(labels) - {-1}) >= 2
 
-        mock_hdbscan.HDBSCAN.side_effect = [mock_instance_0, mock_instance_1]
-
-        with patch.dict("sys.modules", {"hdbscan": mock_hdbscan}):
-            embeddings = np.random.rand(15, 384).astype(np.float32)
-            labels, probs, params = run_clustering(embeddings)
-
-            assert mock_hdbscan.HDBSCAN.call_count == 2
-            assert labels.shape == (15,)
-            assert params["min_cluster_size"] == 2
+    def test_identical_patents_do_not_crash(self):
+        labels, _, _ = run_clustering(np.ones((8, 384), dtype=np.float32))
+        assert labels.shape == (8,)
 
 
 class TestComputeCentroids:

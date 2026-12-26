@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from models.landscape import ClusterInfo, LandscapeMap
+from models.landscape import LANDSCAPE_VERSION, ClusterInfo, LandscapeMap
 
 
 def _fake_db_session(mock_session=None):
@@ -73,10 +73,21 @@ class TestMapLandscapeTool:
         result = await map_landscape("12345678-1234-1234-1234-123456789abc")
         assert result["error"] == "PHASE3_INCOMPLETE"
 
+    @pytest.mark.parametrize("params, is_cached", [
+        ({"version": LANDSCAPE_VERSION, "assignments": {"p1": 0}}, True),
+        ({"version": LANDSCAPE_VERSION, "assignments": {"other": 0}}, False),
+        ({"min_cluster_size": 3}, False),
+        (None, False),
+    ])
+    @patch("clustering.landscape_builder.build_landscape", new_callable=AsyncMock)
+    @patch("db.repositories.patent_repo.get_patents_for_session", new_callable=AsyncMock)
     @patch("db.repositories.landscape_repo.get_latest_landscape_job", new_callable=AsyncMock)
     @patch("embeddings.qdrant_store.ensure_collection_exists", new_callable=AsyncMock)
     @patch("db.connection.get_db_session")
-    async def test_existing_landscape_returns_cached(self, mock_db, mock_qdrant, mock_latest_job):
+    async def test_landscape_is_reused_only_if_current(
+        self, mock_db, mock_qdrant, mock_latest_job, mock_patents, mock_build,
+        params, is_cached
+    ):
         from tools.map_landscape import map_landscape
 
         mock_session_db = AsyncMock()
@@ -97,11 +108,16 @@ class TestMapLandscapeTool:
         existing_job.noise_patent_count = 3
         existing_job.embedding_model = "all-MiniLM-L6-v2"
         existing_job.cluster_records = []
+        existing_job.hdbscan_params = params
         mock_latest_job.return_value = existing_job
+        mock_patents.return_value = [MagicMock(id="p1", title="Patent")]
+        mock_build.side_effect = RuntimeError("rebuilding")
 
         result = await map_landscape("12345678-1234-1234-1234-123456789abc")
-        assert result["status"] == "complete"
-        assert "already built" in result.get("note", "")
+        if is_cached:
+            assert "already built" in result["note"]
+        else:
+            assert "rebuilding" in result["message"]
 
     @patch("clustering.landscape_builder.build_landscape", new_callable=AsyncMock)
     @patch("db.repositories.landscape_repo.update_landscape_job_status", new_callable=AsyncMock)

@@ -87,78 +87,48 @@ class TestUpsertPatentEmbeddings:
             mod._client_instance = old
 
 
+@pytest.fixture
+def client():
+    import embeddings.qdrant_store as mod
+
+    with patch.object(mod, "_client_instance", _mock_qdrant_client()):
+        yield mod._client_instance
+
+
 class TestSearchSimilar:
-    async def test_passes_session_filter(self):
-        import embeddings.qdrant_store as mod
-        old = mod._client_instance
-        mock_client = _mock_qdrant_client()
-        mock_client.search.return_value = []
-        mod._client_instance = mock_client
+    async def test_only_searches_the_given_patents(self, client):
+        from embeddings.qdrant_store import search_similar
 
-        try:
-            query = np.random.rand(384).astype(np.float32)
-            await mod.search_similar(query, session_id="sess-123", k=5)
-            mock_client.search.assert_called_once()
+        client.query_points.return_value.points = ["hit"]
+        assert await search_similar(np.zeros(384), ["id-1", "id-2"], k=5) == ["hit"]
+        kwargs = client.query_points.call_args.kwargs
+        assert kwargs["limit"] == 5
+        assert kwargs["query_filter"].must[0].has_id == ["id-1", "id-2"]
 
-            call_kwargs = mock_client.search.call_args[1]
-            assert call_kwargs["limit"] == 5
-        finally:
-            mod._client_instance = old
+    async def test_failure_is_not_reported_as_no_similar_patents(self, client):
+        from embeddings.qdrant_store import search_similar
 
-    async def test_connection_failure_returns_empty(self):
-        import embeddings.qdrant_store as mod
-        old = mod._client_instance
-        mock_client = _mock_qdrant_client()
-        mock_client.search.side_effect = ConnectionError("down")
-        mod._client_instance = mock_client
-
-        try:
-            query = np.random.rand(384).astype(np.float32)
-            result = await mod.search_similar(query, session_id="s1")
-            assert result == []
-        finally:
-            mod._client_instance = old
+        client.query_points.side_effect = ConnectionError("down")
+        with pytest.raises(ConnectionError):
+            await search_similar(np.zeros(384), ["id-1"])
 
 
-class TestGetAllSessionEmbeddings:
-    async def test_paginates_correctly(self):
-        import embeddings.qdrant_store as mod
-        old = mod._client_instance
-        mock_client = _mock_qdrant_client()
+class TestGetEmbeddings:
+    async def test_ids_and_vectors_stay_aligned(self, client):
+        from embeddings.qdrant_store import get_embeddings
 
-        # Two pages of results
-        page1_points = [
-            MagicMock(id="id-1", vector=[0.1] * 384, payload={}),
-            MagicMock(id="id-2", vector=[0.2] * 384, payload={}),
+        client.retrieve.return_value = [
+            MagicMock(id="b", vector=[0.2] * 384), MagicMock(id="a", vector=[0.1] * 384),
         ]
-        page2_points = [
-            MagicMock(id="id-3", vector=[0.3] * 384, payload={}),
-        ]
+        ids, vectors = await get_embeddings(["a", "b", "missing"])
+        assert ids == ["b", "a"]
+        assert vectors.shape == (2, 384)
+        assert vectors[0][0] == pytest.approx(0.2)
 
-        mock_client.scroll.side_effect = [
-            (page1_points, "offset-2"),  # First page, has more
-            (page2_points, None),         # Last page
-        ]
-        mod._client_instance = mock_client
+    async def test_empty_result(self, client):
+        from embeddings.qdrant_store import get_embeddings
 
-        try:
-            ids, embeddings = await mod.get_all_session_embeddings("sess-1")
-            assert len(ids) == 3
-            assert embeddings.shape == (3, 384)
-            assert mock_client.scroll.call_count == 2
-        finally:
-            mod._client_instance = old
-
-    async def test_empty_result(self):
-        import embeddings.qdrant_store as mod
-        old = mod._client_instance
-        mock_client = _mock_qdrant_client()
-        mock_client.scroll.return_value = ([], None)
-        mod._client_instance = mock_client
-
-        try:
-            ids, embeddings = await mod.get_all_session_embeddings("sess-1")
-            assert len(ids) == 0
-            assert embeddings.shape == (0, 384)
-        finally:
-            mod._client_instance = old
+        client.retrieve.return_value = []
+        ids, vectors = await get_embeddings(["a"])
+        assert ids == []
+        assert vectors.shape == (0, 384)

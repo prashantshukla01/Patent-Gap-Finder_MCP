@@ -128,117 +128,54 @@ async def upsert_patent_embeddings(
 
 async def search_similar(
     query_vector: np.ndarray,
-    session_id: str,
+    patent_db_ids: list[str],
     k: int = 10,
-    score_threshold: float = 0.3,
 ):
-    """Search for similar patents in Qdrant.
+    """Find the patents most similar to a vector.
+
+    Errors are raised, not hidden: treating a failed search as "nothing
+    similar exists" would make every claim look completely novel.
 
     Args:
         query_vector: Embedding vector of shape (384,).
-        session_id: Filter to patents from this session.
+        patent_db_ids: Only consider these patents.
         k: Number of nearest neighbors.
-        score_threshold: Minimum similarity score.
 
     Returns:
-        List of ScoredPoint results.
+        List of ScoredPoint results, most similar first.
     """
     # pyrefly: ignore [missing-import]
-    from qdrant_client.models import (
-        FieldCondition,
-        Filter,
-        MatchValue,
+    from qdrant_client.models import Filter, HasIdCondition
+
+    response = await get_qdrant_client().query_points(
+        collection_name=COLLECTION_NAME,
+        query=query_vector.tolist(),
+        limit=k,
+        with_payload=True,
+        query_filter=Filter(must=[HasIdCondition(has_id=patent_db_ids)]),
     )
-
-    client = get_qdrant_client()
-    try:
-        if hasattr(client, "search"):
-            results = await client.search(
-                collection_name=COLLECTION_NAME,
-                query_vector=query_vector.tolist(),
-                limit=k,
-                score_threshold=score_threshold,
-                with_payload=True,
-                query_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="session_ids",
-                            match=MatchValue(value=str(session_id)),
-                        )
-                    ]
-                ),
-            )
-        else:
-            res = await client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=query_vector.tolist(),
-                limit=k,
-                score_threshold=score_threshold,
-                with_payload=True,
-                query_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="session_ids",
-                            match=MatchValue(value=str(session_id)),
-                        )
-                    ]
-                ),
-            )
-            results = res.points
-        return results
-    except Exception as e:
-        logger.warning("Qdrant search failed: %s", e)
-        return []
+    return response.points
 
 
-async def get_all_session_embeddings(
-    session_id: str,
-) -> tuple[list[str], np.ndarray]:
-    """Retrieve all embeddings for a session via scroll pagination.
-
-    Handles the scroll pagination correctly — the last batch where
-    next_offset is None still contains data.
+async def get_embeddings(patent_db_ids: list[str]) -> tuple[list[str], np.ndarray]:
+    """Retrieve the stored embeddings of the given patents.
 
     Returns:
         (patent_db_ids, embeddings) where embeddings has shape (n, 384).
+        Patents without a stored embedding are left out.
     """
-    # pyrefly: ignore [missing-import]
-    from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-    client = get_qdrant_client()
-    all_ids: list[str] = []
-    all_vectors: list[list[float]] = []
-
-    offset = None
-    while True:
-        points, next_offset = await client.scroll(
-            collection_name=COLLECTION_NAME,
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(
-                        key="session_ids",
-                        match=MatchValue(value=str(session_id)),
-                    )
-                ]
-            ),
-            limit=500,
-            with_vectors=True,
-            with_payload=True,
-            offset=offset,
-        )
-
-        for point in points:
-            all_ids.append(str(point.id))
-            all_vectors.append(point.vector)
-
-        if next_offset is None:
-            break
-        offset = next_offset
-
-    if not all_vectors:
+    points = await get_qdrant_client().retrieve(
+        collection_name=COLLECTION_NAME,
+        ids=patent_db_ids,
+        with_vectors=True,
+        with_payload=False,
+    )
+    if not points:
         return [], np.empty((0, 384), dtype=np.float32)
-
-    return all_ids, np.array(all_vectors, dtype=np.float32)
+    return (
+        [str(point.id) for point in points],
+        np.array([point.vector for point in points], dtype=np.float32),
+    )
 
 
 async def get_collection_stats() -> dict:
