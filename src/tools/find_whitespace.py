@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+
+from models.landscape import HIGH_NOVELTY_SCORE, LANDSCAPE_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -19,13 +20,14 @@ UUID_PATTERN = re.compile(
 
 async def find_whitespace(
     session_id: str,
-    min_novelty_score: float = 0.5,
+    min_novelty_score: float = 0.0,
 ) -> dict:
     """Detect white-space opportunities in the patent landscape.
 
     Args:
         session_id: UUID of the analysis session.
-        min_novelty_score: Minimum novelty score to include (0.0-1.0).
+        min_novelty_score: Leave out claims scoring lower (0.0-1.0). By
+            default every claim is returned with its score.
 
     Returns:
         White-space report with opportunities, or structured error.
@@ -64,21 +66,33 @@ async def find_whitespace(
                 "message": "No complete landscape job found.",
             }
 
-        # Load AI-extracted claims with confidence > 0.4
+        params = landscape_job.hdbscan_params or {}
+        if params.get("version") != LANDSCAPE_VERSION:
+            return {
+                "error": "LANDSCAPE_OUTDATED",
+                "message": (
+                    "This landscape was built by an older version. "
+                    "Call map_landscape to rebuild it, then try again."
+                ),
+            }
+
+        # Load AI-extracted claims
         claims_result = await db.execute(
             select(ExtractedClaim).where(
                 ExtractedClaim.session_id == session_id,
                 ExtractedClaim.extraction_source == "ai",
-                ExtractedClaim.confidence > 0.4,
             )
         )
-        claims = list(claims_result.scalars().all())
+        # (the same claim may have been saved more than once)
+        claims = list(
+            {c.claim_text: c for c in claims_result.scalars().all()}.values()
+        )
 
         if not claims:
             return {
                 "error": "NO_AI_CLAIMS",
                 "message": (
-                    "No AI-extracted claims found with confidence > 0.4. "
+                    "No AI-extracted claims found. "
                     "Run parse_paper first, then call save_claims with extracted claims."
                 ),
             }
@@ -104,34 +118,32 @@ async def find_whitespace(
                 if not cr.is_noise_cluster
             ],
             embedding_model=landscape_job.embedding_model or "all-MiniLM-L6-v2",
-            hdbscan_params=landscape_job.hdbscan_params or {},
+            hdbscan_params=params,
         )
 
-        # Reconstruct centroids from Qdrant
-        from embeddings import qdrant_store
-        from clustering.hdbscan_clusterer import compute_centroids
+        # Centroids of this landscape's clusters
+        import numpy as np
 
+        from clustering.hdbscan_clusterer import compute_centroids
+        from embeddings import qdrant_store
+
+        assignments = params["assignments"]
         try:
-            all_ids, all_embeddings = await qdrant_store.get_all_session_embeddings(
-                session_id
+            all_ids, all_embeddings = await qdrant_store.get_embeddings(
+                list(assignments)
             )
         except Exception as e:
             return {
                 "error": "QDRANT_UNAVAILABLE",
                 "message": f"Cannot retrieve embeddings: {e}",
             }
+        if not all_ids:
+            return {
+                "error": "EMBEDDINGS_MISSING",
+                "message": "The patent embeddings are no longer stored in Qdrant.",
+            }
 
-        # Rebuild labels from Qdrant data for centroid computation
-        import numpy as np
-        from db.repositories import patent_repo
-
-        # Get cluster assignments from DB
-        patents = await patent_repo.get_patents_for_session(db, session_id)
-        id_to_cluster = {str(p.id): (p.cluster_id if p.cluster_id is not None else -1)
-                         for p in patents}
-
-        # Build labels array matching Qdrant order
-        labels = np.array([id_to_cluster.get(pid, -1) for pid in all_ids])
+        labels = np.array([assignments[pid] for pid in all_ids])
         centroids = compute_centroids(all_embeddings, labels)
 
         # Detect whitespace
@@ -142,7 +154,7 @@ async def find_whitespace(
             landscape=landscape,
             claims=claims,
             centroids=centroids,
-            db=db,
+            patent_db_ids=all_ids,
         )
 
         # Filter by min_novelty_score
@@ -154,7 +166,7 @@ async def find_whitespace(
         )
 
         # Update session
-        top_count = sum(1 for o in filtered if o.novelty_score >= 0.75)
+        top_count = sum(1 for o in filtered if o.novelty_score >= HIGH_NOVELTY_SCORE)
         session.whitespace_analysis_complete = True
         session.top_opportunity_count = top_count
         await db.commit()
@@ -166,7 +178,7 @@ async def find_whitespace(
             f"{landscape.total_patents_embedded} patents in "
             f"{landscape.n_clusters} clusters. Found {ws_count} "
             f"white-space opportunities, {top_count} with high novelty "
-            f"(score >= 0.75)."
+            f"(score >= {HIGH_NOVELTY_SCORE})."
         )
 
         return {
@@ -178,6 +190,8 @@ async def find_whitespace(
                     "claim_text": o.claim_text,
                     "claim_type": o.claim_type,
                     "novelty_score": o.novelty_score,
+                    "closest_similarity": o.closest_similarity,
+                    "weak_evidence": o.weak_evidence,
                     "avg_neighbor_similarity": o.avg_neighbor_similarity,
                     "nearest_cluster_label": o.nearest_cluster_label,
                     "nearest_patents": o.nearest_patents,
@@ -188,6 +202,13 @@ async def find_whitespace(
                 }
                 for o in filtered
             ],
+            "score_guide": (
+                "novelty_score runs from 0 (a retrieved patent describes the same "
+                "thing) to 1 (nothing similar was retrieved) and depends on the "
+                "single closest patent. From 0.5 a claim counts as white space. "
+                "It compares wording and topic, only against the retrieved "
+                "patents, so it is not proof of legal novelty."
+            ),
             "non_whitespace_claims": len(claims) - ws_count,
             "top_opportunities": top_count,
             "analysis_summary": summary,
@@ -213,6 +234,9 @@ async def find_whitespace(
                 },
                 "rules": [
                     "Only assess opportunities where is_whitespace=true",
+                    "Show the novelty_score of every claim to the user",
+                    "If weak_evidence=true, say that the search probably missed "
+                    "this topic, and do not present the claim as a real gap",
                     "Compare the claim against nearest_patent_titles",
                     "Recommend 'broad' scope if very novel, 'narrow' if marginal",
                     "Suggest IPC codes based on claim content",

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import logging
 import re
+
+from models.landscape import LANDSCAPE_VERSION
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ UUID_PATTERN = re.compile(
 async def map_landscape(session_id: str) -> dict:
     """Build a patent landscape map from Phase 3 search results.
 
-    Embeds all patents, clusters with HDBSCAN, labels with Gemini.
+    Embeds all patents, clusters and labels them.
 
     Args:
         session_id: UUID of the analysis session.
@@ -78,7 +80,14 @@ async def map_landscape(session_id: str) -> dict:
 
         # Check for existing complete landscape
         existing = await landscape_repo.get_latest_landscape_job(db, session_id)
-        if existing and existing.status == "complete":
+        params = (existing.hdbscan_params or {}) if existing else {}
+        patents = await patent_repo.get_patents_for_session(db, session_id)
+        current_ids = {str(p.id) for p in patents if p.title or p.abstract}
+        is_current = (
+            params.get("version") == LANDSCAPE_VERSION
+            and set(params.get("assignments", {})) == current_ids
+        )
+        if existing and existing.status == "complete" and is_current:
             # Return cached result
             clusters_data = []
             for cr in existing.cluster_records:

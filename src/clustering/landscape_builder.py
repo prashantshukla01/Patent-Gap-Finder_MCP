@@ -3,24 +3,23 @@
 Full flow:
 1. Load patents from DB
 2. Prepare texts and embed via sentence-transformers
-3. Upsert to Qdrant
-4. Run HDBSCAN clustering
-5. Label clusters via Gemini (capped at 20)
-6. Persist results
-7. Return LandscapeMap
+3. Store the embeddings in Qdrant
+4. Cluster
+5. Label each cluster by the words that set it apart
+6. Return LandscapeMap
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Optional
 
 import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from clustering.hdbscan_clusterer import (
-    compute_centroids,
     compute_intra_cluster_similarity,
     find_centroid_patents,
     run_clustering,
@@ -28,7 +27,7 @@ from clustering.hdbscan_clusterer import (
 from embeddings import qdrant_store
 from embeddings.embedding_engine import encode_texts
 from embeddings.text_preparer import batch_prepare_patents
-from models.landscape import ClusterInfo, LandscapeMap
+from models.landscape import LANDSCAPE_VERSION, ClusterInfo, LandscapeMap
 
 logger = logging.getLogger(__name__)
 
@@ -41,45 +40,45 @@ class ClusteringFailedError(Exception):
     """HDBSCAN clustering failed after retries."""
 
 
-# Stop-words excluded from auto-labels
-_STOP_WORDS = {
-    "a", "an", "the", "and", "or", "of", "for", "in", "to", "with",
-    "on", "by", "at", "from", "is", "are", "was", "were", "be", "been",
-    "has", "have", "had", "do", "does", "did", "will", "would", "shall",
-    "should", "may", "might", "can", "could", "not", "no", "its", "it",
-    "this", "that", "these", "those", "using", "based", "method", "methods",
-    "system", "systems", "apparatus", "device", "process", "thereof",
-}
+# Words that say nothing about a cluster's topic
+_STOP_WORDS = set("""
+a an the and or of for in to with on by at from is are was were be been has have
+had do does did will would shall should may might can could not no its it this that
+these those using based method methods system systems apparatus device devices
+process thereof same use used comprising including wherein said one more via
+preparation application invention program medium computer product storage
+""".split())
 
 
-def _auto_label_cluster(titles: list[str], cluster_id: int) -> str:
-    """Generate a cluster label from representative patent titles.
+def _label_clusters(texts_by_cluster: dict[int, list[str]]) -> dict[int, str]:
+    """Label each cluster with the words that set it apart from the others.
 
-    Extracts the most common meaningful words across the titles to
-    produce a short label like "neural network image recognition".
-
-    Args:
-        titles: List of patent titles in this cluster.
-        cluster_id: Cluster ID (used as fallback).
-
-    Returns:
-        A short descriptive label string.
+    A word scores high when it is in many of the cluster's titles and few of
+    the titles elsewhere. Words common to all patents would not tell clusters
+    apart, e.g. "battery" in a battery landscape.
     """
-    import re
-    from collections import Counter
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[a-z]{3,}", text.lower())) - _STOP_WORDS
 
-    word_counts: Counter[str] = Counter()
-    for title in titles:
-        words = re.findall(r"[a-zA-Z]{3,}", title.lower())
-        meaningful = [w for w in words if w not in _STOP_WORDS]
-        word_counts.update(meaningful)
+    counts = {
+        cluster_id: Counter(word for text in texts for word in words(text))
+        for cluster_id, texts in texts_by_cluster.items()
+    }
+    total = sum(counts.values(), Counter())
+    n_texts = sum(len(texts) for texts in texts_by_cluster.values())
 
-    if not word_counts:
-        return f"cluster {cluster_id}"
+    labels = {}
+    for cluster_id, texts in texts_by_cluster.items():
+        size, others = len(texts), n_texts - len(texts)
 
-    # Take top 3-4 most common words
-    top_words = [word for word, _ in word_counts.most_common(4)]
-    return " ".join(top_words)
+        def score(word: str) -> float:
+            inside = counts[cluster_id][word] / size
+            outside = (total[word] - counts[cluster_id][word]) / others if others else 0
+            return inside * (inside - outside)
+
+        ranked = sorted(counts[cluster_id], key=lambda word: (-score(word), word))
+        labels[cluster_id] = " ".join(ranked[:4]) or f"cluster {cluster_id}"
+    return labels
 
 
 async def build_landscape(
@@ -130,30 +129,19 @@ async def build_landscape(
             "abstract": (p.abstract or "")[:512],
             "ipc_codes": p.ipc_codes or [],
             "source": p.source or "",
-            "session_ids": [str(session_id)],
         }
         for p in patents
     ]
     await qdrant_store.upsert_patent_embeddings(patent_db_ids, embeddings, payloads)
 
-    # Step 4 — Retrieve all embeddings from Qdrant for clustering
-    all_ids, all_embeddings = await qdrant_store.get_all_session_embeddings(
-        session_id
-    )
-
-    if len(all_ids) < 5:
-        raise InsufficientPatentsError(
-            f"Only {len(all_ids)} embeddings in Qdrant. Need at least 5."
-        )
-
-    # Step 5 — Run HDBSCAN
+    # Step 4 — Cluster
+    all_ids, all_embeddings = patent_db_ids, embeddings
     labels, probabilities, params_used = run_clustering(all_embeddings)
-    centroids = compute_centroids(all_embeddings, labels)
 
     n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
     noise_count = int((labels == -1).sum())
 
-    # Step 6 — Label clusters via Gemini (cap at 20)
+    # Step 5 — Describe each cluster, largest first
     clusters: list[ClusterInfo] = []
     cluster_ids_to_label = sorted(
         [cid for cid in set(labels) if cid != -1],
@@ -166,7 +154,15 @@ async def build_landscape(
     for p in patents:
         id_to_patent[str(p.id)] = p
 
-    for idx, cluster_id in enumerate(cluster_ids_to_label):
+    cluster_labels = _label_clusters({
+        int(cluster_id): [
+            id_to_patent[db_id].title or id_to_patent[db_id].abstract
+            for db_id, label in zip(all_ids, labels) if label == cluster_id
+        ]
+        for cluster_id in cluster_ids_to_label
+    })
+
+    for cluster_id in cluster_ids_to_label:
         mask = labels == cluster_id
         patent_count = int(mask.sum())
 
@@ -187,24 +183,19 @@ async def build_landscape(
             all_embeddings, labels, cluster_id
         )
 
-        # Label via keyword extraction from representative titles
-        label = f"cluster {cluster_id}"
-        tech_domain = ""
-        if centroid_titles:
-            label = _auto_label_cluster(centroid_titles, cluster_id)
-            tech_domain = label
+        label = cluster_labels[int(cluster_id)]
 
         clusters.append(ClusterInfo(
             cluster_id=int(cluster_id),
             label=label,
-            technical_domain=tech_domain,
+            technical_domain=label,
             patent_count=patent_count,
             centroid_patent_ids=centroid_patent_ids,
             avg_internal_similarity=round(avg_sim, 4),
             representative_titles=centroid_titles[:3],
         ))
 
-    # Step 7 — Update patent records with cluster assignments
+    # Step 6 — Update patent records with cluster assignments
     for i, db_id in enumerate(all_ids):
         cluster_id_val = int(labels[i])
         cluster_label = None
@@ -224,7 +215,7 @@ async def build_landscape(
         except Exception as e:
             logger.warning("Failed to update patent %s metadata: %s", db_id, e)
 
-    # Step 8 — Build and return LandscapeMap
+    # Step 7 — Build and return LandscapeMap
     landscape = LandscapeMap(
         session_id=session_id,
         total_patents_embedded=len(all_ids),
@@ -232,7 +223,15 @@ async def build_landscape(
         noise_patent_count=noise_count,
         clusters=clusters,
         embedding_model="all-MiniLM-L6-v2",
-        hdbscan_params=params_used,
+        hdbscan_params={
+            **params_used,
+            "version": LANDSCAPE_VERSION,
+            # Kept with this landscape, because other analyses can share a
+            # patent and place it in a different cluster
+            "assignments": {
+                db_id: int(label) for db_id, label in zip(all_ids, labels)
+            },
+        },
         created_at=datetime.now(timezone.utc),
     )
 

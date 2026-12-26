@@ -19,7 +19,7 @@ UUID_PATTERN = re.compile(
 
 async def draft_claims(
     session_id: str,
-    min_novelty_score: float = 0.5,
+    min_novelty_score: float = 0.0,
 ) -> dict:
     """Return whitespace opportunities with USPTO claim drafting instructions.
 
@@ -80,10 +80,11 @@ async def draft_claims(
             return {
                 "error": "NO_OPPORTUNITIES",
                 "message": (
-                    f"No whitespace opportunities found with novelty score ≥ {min_novelty_score}. "
-                    "Try lowering the min_novelty_score parameter."
+                    "None of the claims is a white-space opportunity with novelty "
+                    f"score ≥ {min_novelty_score}: similar patents already exist. "
+                    "Call find_whitespace to see the score and closest patents of "
+                    "each claim, then save narrower claims and run it again."
                 ),
-                "suggestion": "Try min_novelty_score=0.3 for a broader analysis",
             }
 
         # Load patent details for context

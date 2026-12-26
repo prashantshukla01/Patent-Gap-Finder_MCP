@@ -27,6 +27,7 @@ Researchers and startup CTOs routinely build patentable innovations without real
 
 - [Architecture Overview](#architecture-overview)
 - [Features](#features)
+- [How Novelty Is Scored](#how-novelty-is-scored)
 - [Observability & Live Metrics](#observability--live-metrics)
 - [MCP Tools](#mcp-tools)
 - [Tech Stack](#tech-stack)
@@ -107,17 +108,60 @@ Researchers and startup CTOs routinely build patentable innovations without real
 
 ### Phase 4 — Landscape Analysis
 - Sentence-transformer embeddings for all retrieved patents (`all-MiniLM-L6-v2`)
-- HDBSCAN clustering of the patent landscape stored in Qdrant vector database
-- Cosine-distance white-space detection with configurable novelty threshold
-- `find_whitespace` returns opportunities with instructions for Claude to assess novelty
+- PCA + HDBSCAN clustering of the patents found for each session, with hierarchical clustering as a fallback
+- Clusters named after the words that set them apart from the other clusters
+- Every claim gets a novelty score by default, based on its closest patent (see [How Novelty Is Scored](#how-novelty-is-scored))
+- `find_whitespace` returns the scored claims with instructions for Claude to assess novelty
 
 ### Phase 5 — Drafting and Deployment
 - `draft_claims` returns opportunities with USPTO drafting rules for Claude to draft claims
 - ReportLab PDF report generation (attorney-ready output with cover page and methodology)
 - API key authentication middleware + per-IP rate limiting (HTTP transport)
 - Health endpoint (`/health`) for container orchestration
-- Full Web UI (Next.js 15) with D3.js patent landscape visualization
+- Full Web UI (Next.js 16) with D3.js patent landscape visualization
 - Railway production deployment via Docker
+
+---
+
+## How Novelty Is Scored
+
+### Clustering
+
+`map_landscape` groups the patents found for the session:
+
+1. Each patent's title and abstract are embedded with `all-MiniLM-L6-v2` (384 dimensions).
+2. PCA reduces the embeddings to 10 dimensions. Without this step, HDBSCAN leaves most patents unclustered.
+3. HDBSCAN groups them. If it finds fewer than 2 clusters, or leaves out more than 60% of the patents, hierarchical clustering is used instead.
+
+Patents that fit no cluster are reported as noise, but claims are still compared with them.
+
+### Novelty score
+
+`find_whitespace` compares each claim with every patent in the session. Only the **closest** patent sets the score, because one patent describing the same thing is enough to make a claim not novel:
+
+```
+novelty_score = (0.85 - closest_similarity) / (0.85 - 0.20)     limited to 0.0 – 1.0
+```
+
+`closest_similarity` is the cosine similarity between the claim and its closest patent. The limits were measured on 892 real patents in 10 fields: 0.85 is typical of texts about the same invention, and 0.20 of unrelated fields.
+
+| Closest similarity | Novelty score | Result |
+|---|---|---|
+| 0.85 or higher | 0.00 | A patent describes the same thing |
+| 0.70 | 0.23 | Close prior art |
+| 0.52 | 0.51 | White space (0.5 or higher) |
+| 0.46 | 0.60 | High novelty (0.6 or higher) |
+| Below 0.30 | Above 0.84 | White space, marked `weak_evidence` |
+
+- **All claims are returned by default.** Pass `min_novelty_score` to leave out lower scores.
+- **`weak_evidence: true`** means no retrieved patent is close to the claim. The search may have missed the topic, so check the keywords before trusting the score.
+- **The white-space cutoff** can be changed with `NOVELTY_THRESHOLD`.
+
+> **This is not a legal novelty opinion.** The score compares wording and topic, and only with the patents the search returned. A well-known idea can score high if the search missed the relevant patents.
+
+### Upgrading from an earlier version
+
+Landscapes built before this change return `LANDSCAPE_OUTDATED` from `find_whitespace`. Run `map_landscape` again on the session, then `find_whitespace`. `NOVELTY_THRESHOLD` replaces `WHITESPACE_THRESHOLD`, which is no longer read.
 
 ---
 
@@ -138,10 +182,10 @@ You can inspect the live execution traces, model latency, and evaluation scores 
 | Metric | Range | Description |
 | :--- | :--- | :--- |
 | **`silhouette_score`** | `-1.0` to `+1.0` | Mathematical cluster cohesion and separation quality calculated across patent embedding space. |
-| **`noise_ratio`** | `0.0` to `1.0` | Percentage of retrieved prior art patents identified as outlier noise by HDBSCAN. |
+| **`noise_ratio`** | `0.0` to `1.0` | Percentage of retrieved prior art patents that do not belong to any cluster. |
 | **`cluster_count`** | `0+` | Number of distinct patent technological landscape clusters formed. |
-| **`whitespace_opportunity_count`** | `0+` | Number of identified white-space innovation gap regions. |
-| **`avg_claim_novelty_score`** | `0.0` to `1.0` | Average cosine distance between research paper claims and nearest prior art patents. |
+| **`whitespace_opportunity_count`** | `0+` | Number of claims counted as white space (novelty score of 0.5 or higher by default). |
+| **`avg_claim_novelty_score`** | `0.0` to `1.0` | Average novelty score of the paper's claims, each based on its single closest patent (0 = same invention found, 1 = nothing similar found). |
 | **`claim_structural_compliance`** | `0.0` to `1.0` | Automated USPTO 35 U.S.C. 112 structural validator (preamble, transition word `comprising`, body technical limitations). |
 | **`SentenceTransformer.encode_texts`** | `ms` | Dense vector embedding latency and item throughput profiling. |
 | **FastMCP Tool Traces** | `ms` | Input payloads, session IDs, execution durations, and output responses across all 13 FastMCP tools. |
@@ -160,10 +204,10 @@ All 13 tools are callable from Claude Desktop or any MCP client.
 | `save_classification` | Persist Claude's IPC mappings | `session_id`, `mappings`, `top_ipc_codes`, `search_keywords` | Confirmation + next step |
 | `search_prior_art` | Search EPO + Lens.org + SerpAPI | `session_id: str` | Job ID (async) |
 | `get_search_status` | Poll patent search job | `job_id: str` | Status + patent counts |
-| `map_landscape` | Embed + cluster patents | `session_id: str` | Cluster map |
-| `find_whitespace` | Detect patentable gaps | `session_id: str`, `min_novelty_score: float` | Opportunities + assessment ai_instructions |
+| `map_landscape` | Embed + cluster patents | `session_id: str` | Cluster map with labels and patent counts |
+| `find_whitespace` | Score claims and detect gaps | `session_id: str`, `min_novelty_score: float = 0.0` | Every claim with `novelty_score`, `closest_similarity`, `weak_evidence` + assessment ai_instructions |
 | `save_whitespace` | Persist Claude's novelty assessments | `session_id`, `assessments` | Confirmation + next step |
-| `draft_claims` | Get opportunities with USPTO drafting instructions | `session_id: str` | Opportunities + drafting ai_instructions |
+| `draft_claims` | Get opportunities with USPTO drafting instructions | `session_id: str`, `min_novelty_score: float = 0.0` | Opportunities + drafting ai_instructions |
 | `save_drafted_claims` | Persist Claude's drafted claims | `session_id`, `claim_sets` | Confirmation + next step |
 | `export_report` | Generate PDF analysis report | `session_id: str` | Base64-encoded PDF |
 | `get_session` | Retrieve past analysis | `session_id: str` | Full session data |
@@ -187,7 +231,7 @@ All 13 tools are callable from Claude Desktop or any MCP client.
 | MCP Framework | FastMCP 2.14 | Tool registration, stdio + streamable-HTTP transport |
 | **Primary Client** | **Claude Desktop** | **All AI reasoning — claim extraction, IPC classification, novelty assessment, claim drafting** |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` | Patent vector embeddings (174 MB, cached) |
-| Clustering | HDBSCAN | Patent landscape clustering |
+| Clustering | PCA + HDBSCAN (scikit-learn hierarchical fallback) | Patent landscape clustering |
 | PDF Parsing | PyMuPDF + pdfplumber | Multi-column PDF ingestion |
 | HTTP | httpx (async) | Patent API calls, arXiv fetch |
 | Database | PostgreSQL + SQLAlchemy 2.0 + asyncpg | Session and patent persistence |
@@ -195,7 +239,7 @@ All 13 tools are callable from Claude Desktop or any MCP client.
 | Cache | Redis (redis-py async) | Patent API result caching (7-day TTL) |
 | Task Queue | Celery + Redis | Async patent search jobs |
 | Report | ReportLab | Attorney-ready PDF generation |
-| Web UI | Next.js 15 + D3.js | Patent landscape visualization |
+| Web UI | Next.js 16 + D3.js | Patent landscape visualization |
 | Package Manager | uv (cpython 3.11.15 managed) | Dependency management and venv |
 | Infrastructure | Docker Compose | Local dev: Postgres, Redis, Qdrant |
 
@@ -234,21 +278,17 @@ uv sync
 
 > This downloads uv's managed CPython 3.11.15 if needed and installs all packages into `.venv`.
 
-### 3. Copy environment config
+### 3. Create the environment config
 
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and fill in your API keys (see [Configuration](#configuration)).
+Create a file named `.env` in the project folder, using the template in [Configuration](#configuration), and fill in your password and API keys.
 
 ### 4. Start infrastructure services
 
 ```bash
-docker compose up -d postgres redis qdrant
+docker compose up -d postgres redis qdrant worker
 ```
 
-This starts PostgreSQL on `5432`, Redis on `6379`, and Qdrant on `6333`.
+This starts PostgreSQL on `5432`, Redis on `6379`, Qdrant on `6333`, and the worker that runs the patent searches. After updating the code, add `--build` to rebuild the worker.
 
 ### 5. Run database migrations
 
@@ -268,11 +308,15 @@ This caches the 174 MB model so Claude Desktop doesn't wait on first launch.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and set the following variables:
+Put the following variables in `.env`. Never commit this file.
 
 ```bash
 # ── PostgreSQL (required) ──────────────────────────────────────────
-# Use URL-encoded password for special characters (@ → %40)
+# POSTGRES_PASSWORD is used by Docker Compose. If it contains characters such as
+# @ : / or %, also set POSTGRES_PASSWORD_URLENCODED (@ → %40), and use the
+# URL-encoded form in DATABASE_URL.
+POSTGRES_PASSWORD=password
+# POSTGRES_PASSWORD_URLENCODED=
 DATABASE_URL=postgresql+asyncpg://postgres:password@localhost:5432/patent_gap_finder
 
 # ── Redis (required) ───────────────────────────────────────────────
@@ -302,7 +346,15 @@ MCP_TRANSPORT=stdio
 # ── HTTP transport security (streamable-http mode only) ────────────
 MCP_API_KEY=your_secret_api_key_here
 RATE_LIMIT_PER_MINUTE=30
+
+# ── Novelty scoring (optional, defaults shown) ─────────────────────
+# Score from which a claim counts as white space
+NOVELTY_THRESHOLD=0.5
+# Number of patents used for the average similarity (does not affect the score)
+K_NEAREST_PATENTS=10
 ```
+
+`MCP_API_KEY` is a secret you make up yourself, for example with `openssl rand -hex 32`. The web UI needs the same value: copy `web/.env.local.example` to `web/.env.local` and set it there.
 
 > No Gemini or Anthropic API key required. Claude Desktop uses the user's own Claude account for all AI reasoning.
 
@@ -318,7 +370,7 @@ You do **not** need to run it manually.
 ### For Web UI / API (HTTP mode)
 
 ```bash
-PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m patent_gap_finder.server
+PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m server
 ```
 
 Server starts at `http://localhost:8000`. Health check: `curl http://localhost:8000/health`
@@ -327,10 +379,10 @@ Server starts at `http://localhost:8000`. Health check: `curl http://localhost:8
 
 ```bash
 # 1. Start infrastructure
-docker compose up -d postgres redis qdrant
+docker compose up -d postgres redis qdrant worker
 
 # 2. (Optional) Start HTTP server for Web UI
-PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m patent_gap_finder.server
+PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m server
 ```
 
 ---
@@ -353,7 +405,7 @@ Add the following to your Claude Desktop config file:
         "run",
         "python",
         "-m",
-        "patent_gap_finder.server"
+        "server"
       ],
       "env": {
         "PYTHONPATH": "/absolute/path/to/Patent-Gap-Finder/src",
@@ -405,10 +457,10 @@ Claude: [calls parse_paper]          → Extracts "Attention Is All You Need"
 Found 2 white-space opportunities:
 
 1. G06N 3/04 — Multi-head self-attention with learned positional sparsity
-   Novelty score: 0.82 | No direct prior art coverage
+   Novelty score: 0.82 | Closest patent similarity: 0.32
 
 2. G06F 40/30 — Cross-attention alignment for sequence-to-sequence tasks
-   Novelty score: 0.71 | Only 3 tangential patents found
+   Novelty score: 0.71 | Closest patent similarity: 0.39
 ```
 
 ### From a local PDF
@@ -437,7 +489,7 @@ Claude: [calls get_session]   → Full session with all results
 | **Phase 1** | Complete | PDF + arXiv ingestion, heuristic claim extraction, FastMCP scaffold |
 | **Phase 2** | Complete | Instruct-then-save AI workflow, IPC/CPC classification via Claude, PostgreSQL persistence |
 | **Phase 3** | Complete | EPO + Lens.org + SerpAPI search, Redis cache, async jobs |
-| **Phase 4** | Complete | Qdrant embeddings, HDBSCAN clustering, white-space detection |
+| **Phase 4** | Complete | Qdrant embeddings, PCA + HDBSCAN clustering, novelty scoring, white-space detection |
 | **Phase 5** | Complete | USPTO claim drafting via Claude, PDF export, auth middleware, Web UI, Railway deploy |
 
 ---
@@ -448,80 +500,81 @@ Claude: [calls get_session]   → Full session with all results
 Patent-Gap-Finder/
 ├── pyproject.toml                  # Dependencies (managed by uv)
 ├── uv.lock                         # Locked dependency graph
-├── .env.example                    # Environment variable template
-├── docker-compose.yml              # Local dev: Postgres, Redis, Qdrant
-├── docker-compose.prod.yml         # Production compose override
-├── Dockerfile                      # MCP server container
-├── railway.toml                    # Railway deployment config
+├── docker-compose.yml              # Local dev: databases, worker, MCP server
+├── docker-compose.prod.yml         # Production stack, including the web UI
+├── Dockerfile                      # MCP server and worker image
+├── railway.json                    # Railway deployment config
 ├── alembic.ini                     # DB migration config
 ├── README.md
 │
 ├── src/
-│   └── patent_gap_finder/
-│       ├── server.py               # FastMCP entrypoint — 13 tools, 5 resources
-│       │
-│       ├── tools/                  # MCP tool handlers (one file per tool)
-│       │   ├── parse_paper.py      # Parse PDF/arXiv, return ai_instructions
-│       │   ├── save_claims.py      # Persist Claude's extracted claims
-│       │   ├── classify_ipc.py     # Return claims + IPC instructions for Claude
-│       │   ├── save_classification.py
-│       │   ├── search_prior_art.py
-│       │   ├── get_search_status.py
-│       │   ├── map_landscape.py
-│       │   ├── find_whitespace.py  # Return gaps + novelty instructions for Claude
-│       │   ├── save_whitespace.py
-│       │   ├── draft_claims.py     # Return opportunities + USPTO rules for Claude
-│       │   ├── save_drafted_claims.py
-│       │   ├── export_report.py
-│       │   └── get_session.py
-│       │
-│       ├── parsers/                # Input ingestion
-│       │   ├── pdf_parser.py       # PyMuPDF + pdfplumber multi-column
-│       │   └── arxiv_parser.py     # arXiv API + PDF download
-│       │
-│       ├── ai/                     # Architecture documentation only
-│       │   └── __init__.py         # Instruct-then-save pattern description
-│       │
-│       ├── search/                 # Patent API clients
-│       │   ├── uspto_client.py     # Lens.org (USPTO replacement, post-2026 migration)
-│       │   ├── epo_client.py       # EPO OPS + OAuth2
-│       │   ├── serpapi_client.py
-│       │   ├── search_coordinator.py
-│       │   └── normalizer.py       # Unified Patent schema + dedup
-│       │
-│       ├── embeddings/             # Vector storage
-│       │   ├── embedding_engine.py # sentence-transformers singleton
-│       │   └── qdrant_store.py     # Qdrant upsert + ANN search
-│       │
-│       ├── clustering/             # Phase 4 landscape analysis
-│       │   ├── landscape_builder.py  # HDBSCAN clustering
-│       │   └── whitespace_detector.py # Gap detection + novelty scoring
-│       │
-│       ├── drafting/               # Phase 5 formatting
-│       │   └── claim_formatter.py  # USPTO format validation
-│       │
-│       ├── reporting/              # Phase 5 PDF output
-│       │   └── pdf_report.py       # ReportLab PDF generation
-│       │
-│       ├── middleware/             # HTTP transport security
-│       │   ├── auth.py             # API key authentication
-│       │   └── rate_limiter.py     # Per-IP Redis rate limiting
-│       │
-│       ├── cache/
-│       │   └── redis_client.py     # Async Redis wrapper, TTL management
-│       │
-│       ├── db/                     # Database layer
-│       │   ├── connection.py       # Async engine, init_db()
-│       │   ├── models.py           # SQLAlchemy ORM
-│       │   ├── migrations/         # Alembic migrations
-│       │   └── repositories/       # Repository pattern
-│       │
-│       └── models/                 # Pydantic schemas
-│           ├── paper.py
-│           ├── ipc.py
-│           └── patent.py
+│   ├── server.py               # FastMCP entrypoint — 13 tools, 5 resources
+│   │
+│   ├── tools/                  # MCP tool handlers (one file per tool)
+│   │   ├── parse_paper.py      # Parse PDF/arXiv, return ai_instructions
+│   │   ├── save_claims.py      # Persist Claude's extracted claims
+│   │   ├── classify_ipc.py     # Return claims + IPC instructions for Claude
+│   │   ├── save_classification.py
+│   │   ├── search_prior_art.py
+│   │   ├── get_search_status.py
+│   │   ├── map_landscape.py
+│   │   ├── find_whitespace.py  # Return gaps + novelty instructions for Claude
+│   │   ├── save_whitespace.py
+│   │   ├── draft_claims.py     # Return opportunities + USPTO rules for Claude
+│   │   ├── save_drafted_claims.py
+│   │   ├── export_report.py
+│   │   └── get_session.py
+│   │
+│   ├── parsers/                # Input ingestion
+│   │   ├── pdf_parser.py       # PyMuPDF + pdfplumber multi-column
+│   │   └── arxiv_parser.py     # arXiv API + PDF download
+│   │
+│   ├── ai/                     # Architecture documentation only
+│   │   └── __init__.py         # Instruct-then-save pattern description
+│   │
+│   ├── search/                 # Patent API clients
+│   │   ├── uspto_client.py     # Lens.org (USPTO replacement, post-2026 migration)
+│   │   ├── epo_client.py       # EPO OPS + OAuth2
+│   │   ├── serpapi_client.py
+│   │   ├── search_coordinator.py
+│   │   └── normalizer.py       # Unified Patent schema + dedup
+│   │
+│   ├── embeddings/             # Vector storage
+│   │   ├── embedding_engine.py # sentence-transformers singleton
+│   │   ├── text_preparer.py    # Text that gets embedded
+│   │   └── qdrant_store.py     # Qdrant upsert + similarity search
+│   │
+│   ├── clustering/             # Phase 4 landscape analysis
+│   │   ├── hdbscan_clusterer.py  # PCA + HDBSCAN, hierarchical fallback
+│   │   ├── landscape_builder.py  # Builds, labels and stores the landscape
+│   │   └── whitespace_detector.py # Gap detection + novelty scoring
+│   │
+│   ├── drafting/               # Phase 5 formatting
+│   │   └── claim_formatter.py  # USPTO format validation
+│   │
+│   ├── reporting/              # Phase 5 PDF output
+│   │   └── pdf_report.py       # ReportLab PDF generation
+│   │
+│   ├── middleware/             # HTTP transport security
+│   │   ├── auth.py             # API key authentication
+│   │   └── rate_limiter.py     # Per-IP Redis rate limiting
+│   │
+│   ├── cache/
+│   │   └── redis_client.py     # Async Redis wrapper, TTL management
+│   │
+│   ├── db/                     # Database layer
+│   │   ├── connection.py       # Async engine, init_db()
+│   │   ├── models.py           # SQLAlchemy ORM
+│   │   ├── migrations/         # Alembic migrations
+│   │   └── repositories/       # Repository pattern
+│   │
+│   └── models/                 # Pydantic schemas
+│       ├── paper.py
+│       ├── ipc.py
+│       ├── landscape.py
+│       └── patent.py
 │
-├── web/                            # Next.js 15 Web UI
+├── web/                            # Next.js 16 Web UI
 │   ├── src/app/                    # App router pages
 │   ├── src/components/             # React components
 │   ├── src/hooks/                  # usePipeline, useSession
@@ -559,7 +612,7 @@ No credit card required for any of these. The server itself needs no AI API key.
 PYTHONPATH=src uv run pytest tests/ -m "not integration" -v
 
 # Run with coverage
-PYTHONPATH=src uv run pytest --cov=patent_gap_finder --cov-report=html
+PYTHONPATH=src uv run --with pytest-cov pytest --cov=src --cov-report=html
 
 # Run linter
 uv run ruff check src/
@@ -595,7 +648,7 @@ PYTHONPATH=src uv run pytest tests/test_pdf_parser.py -v
 ### Local (Docker Compose)
 
 ```bash
-docker compose up -d postgres redis qdrant
+docker compose up -d postgres redis qdrant worker
 PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m server
 ```
 
@@ -607,7 +660,7 @@ PYTHONPATH=src MCP_TRANSPORT=streamable-http uv run python -m server
 4. Add Qdrant as a separate service using `qdrant/qdrant` image
 5. Set environment variables in Railway dashboard (see [Configuration](#configuration))
 
-Railway will run `alembic upgrade head` before starting the server (configured in `railway.toml`).
+Railway will run `alembic upgrade head` before starting the server (in `scripts/entrypoint.sh`, set by `railway.json`).
 
 ---
 

@@ -360,7 +360,7 @@ async def map_landscape(session_id: str) -> dict:
 @trace_tool("find_whitespace")
 async def find_whitespace(
     session_id: str,
-    min_novelty_score: float = 0.5,
+    min_novelty_score: float = 0.0,
 ) -> dict:
     """Detect patentable white-space opportunities.
 
@@ -370,7 +370,8 @@ async def find_whitespace(
 
     Args:
         session_id: UUID of the analysis session.
-        min_novelty_score: Minimum novelty score threshold (0.0-1.0).
+        min_novelty_score: Leave out claims scoring lower (0.0-1.0). By
+            default every claim is returned with its novelty score.
 
     Returns:
         White-space report with opportunities and assessment instructions.
@@ -403,7 +404,7 @@ async def save_whitespace(
 @trace_tool("draft_claims")
 async def draft_claims(
     session_id: str,
-    min_novelty_score: float = 0.5,
+    min_novelty_score: float = 0.0,
 ) -> dict:
     """Get whitespace opportunities with USPTO claim drafting instructions.
 

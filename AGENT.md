@@ -71,14 +71,13 @@ Patent-MCP/
 ├── SECURITY.md
 ├── CODE_OF_CONDUCT.md
 ├── pyproject.toml                    # uv-managed dependencies
-├── .env.example                      # Template — copy to .env
 ├── .env                              # Local secrets — git-ignored
 ├── .gitignore
 ├── alembic.ini                       # DB migration config
 ├── docker-compose.yml                # Local dev (Postgres, Redis, Qdrant)
 ├── docker-compose.prod.yml           # Production
 ├── Dockerfile                        # MCP server image
-├── railway.toml                      # Railway deployment config
+├── railway.json                      # Railway deployment config
 │
 ├── src/
 │   └── patent_gap_finder/
@@ -195,8 +194,8 @@ fetch, store, and compute.
 | 3 | `search_prior_art` | `(session_id: str)` | Dispatch Celery patent search. Returns job_id immediately |
 | 4 | `get_search_status` | `(job_id: str)` | Poll patent search job completion and results |
 | 5 | `map_landscape` | `(session_id: str)` | Embed patents → HDBSCAN cluster → store in Qdrant |
-| 6 | `find_whitespace` | `(session_id: str, min_novelty_score: float = 0.5)` | Cosine distance gap detection against patent clusters |
-| 7 | `draft_claims` | `(session_id: str, min_novelty_score: float = 0.5)` | Build USPTO-format independent + dependent claims |
+| 6 | `find_whitespace` | `(session_id: str, min_novelty_score: float = 0.0)` | Cosine distance gap detection against patent clusters |
+| 7 | `draft_claims` | `(session_id: str, min_novelty_score: float = 0.0)` | Build USPTO-format independent + dependent claims |
 | 8 | `export_report` | `(session_id: str)` | Generate ReportLab PDF. Returns base64-encoded bytes |
 | 9 | `get_session` | `(session_id: str)` | Retrieve full session data, claims, patents, opportunities |
 
@@ -273,7 +272,7 @@ uv run alembic upgrade head
 
 ## Environment Variables
 
-Copy `.env.example` to `.env` and fill in values.
+Create `.env` with these values.
 
 ### Required (project will not start without these)
 
@@ -306,7 +305,7 @@ MCP_API_KEY=random_secret_string
 # Tuning
 RATE_LIMIT_PER_MINUTE=30
 LOG_LEVEL=INFO
-WHITESPACE_THRESHOLD=0.65
+NOVELTY_THRESHOLD=0.5
 K_NEAREST_PATENTS=10
 ```
 
@@ -354,12 +353,12 @@ print('Model ready')
 
 ### Start Celery worker (Terminal 1)
 ```bash
-uv run celery -A patent_gap_finder.workers.celery_app worker --loglevel=info
+uv run celery -A workers.celery_app worker --loglevel=info
 ```
 
 ### Start MCP server (Terminal 2)
 ```bash
-uv run python -m patent_gap_finder.server
+uv run python -m server
 ```
 
 ### Connect to Claude Desktop
@@ -377,7 +376,7 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
         "run",
         "python",
         "-m",
-        "patent_gap_finder.server"
+        "server"
       ],
       "env": {
         "DATABASE_URL": "postgresql+asyncpg://postgres:password@localhost:5432/patent_gap_finder",
@@ -484,28 +483,36 @@ No API keys needed to run the unit test suite.
 - **Size**: ~90MB (cached in `~/.cache/huggingface/` after first download)
 
 ### Text preparation
-- Patents: `"patent abstract: {title}. {abstract[:512]}"`
-- Claims: `"research claim: {claim_text}"`
+- Patents: `"{title}. {abstract}"`, up to 1500 characters
+- Claims: the claim text
+- No prefixes such as `"patent abstract:"`: they make unrelated texts look alike
 
-### HDBSCAN parameters
+### Clustering
+1. Reduce the 384-dimension embeddings to 10 with PCA. Without this, HDBSCAN marks most patents as noise.
+2. Run HDBSCAN:
+
 | Patent count | min_cluster_size | min_samples |
 |---|---|---|
 | < 80 | 3 | 2 |
-| 80–150 | 4 | 2 |
+| 80–149 | 4 | 2 |
 | ≥ 150 | 5 | 3 |
 
-Noise points (label = -1) are stored but excluded from white-space analysis.
+3. If that gives fewer than 2 clusters or over 60% noise, use hierarchical clustering.
 
-### White-space detection thresholds
-```python
-WHITESPACE_THRESHOLD = 0.65      # avg cosine similarity to K nearest patents
-CLUSTER_DISTANCE_THRESHOLD = 0.40 # euclidean distance to nearest centroid
-K_NEAREST = 10                   # neighbors considered per claim
+Noise points (label = -1) belong to no cluster, but claims are still compared with them.
+Raise `LANDSCAPE_VERSION` when changing any of this, so that stored landscapes are rebuilt.
+
+### Novelty score
+Only the single closest patent counts:
+
+```
+novelty_score = clip((0.85 - closest_similarity) / (0.85 - 0.20), 0, 1)
 ```
 
-A claim is flagged as white-space when BOTH:
-- `avg_neighbor_similarity < WHITESPACE_THRESHOLD`
-- `nearest_centroid_distance > CLUSTER_DISTANCE_THRESHOLD`
+- 0.85 is the similarity of texts about the same invention, 0.20 of unrelated ones. Both were measured with this embedding model, so measure again if the model changes.
+- `is_whitespace`: score of at least `NOVELTY_THRESHOLD` (default 0.5)
+- High novelty: score of at least 0.6
+- `weak_evidence`: closest similarity below 0.30, so the search probably missed the topic
 
 ---
 
@@ -574,10 +581,10 @@ response = anthropic_client.messages.create(...)  # never do this
 ### Start commands
 ```bash
 # MCP server
-python -m patent_gap_finder.server --transport streamable-http --port $PORT
+python -m server --transport streamable-http --port $PORT
 
 # Celery worker
-celery -A patent_gap_finder.workers.celery_app worker --loglevel=info --concurrency=2
+celery -A workers.celery_app worker --loglevel=info --concurrency=2
 ```
 
 ### Required Railway environment variables

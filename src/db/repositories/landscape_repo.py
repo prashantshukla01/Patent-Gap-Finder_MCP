@@ -133,8 +133,29 @@ async def create_whitespace_opportunities(
     job_id: str,
     opportunities: list[WhitespaceOpportunity],
 ) -> None:
-    """Persist white-space opportunities to the database."""
+    """Persist white-space opportunities to the database.
+
+    If a claim was analyzed before, its record is updated and keeps its ID and
+    assessment, instead of adding a second one. opportunity_id is set to match.
+    """
+    saved = {
+        o.claim_text: o for o in await get_whitespace_opportunities(db, session_id)
+    }
     for opp in opportunities:
+        existing = saved.get(opp.claim_text)
+        if existing:
+            opp.opportunity_id = existing.id
+            existing.landscape_job_id = job_id
+            existing.novelty_score = opp.novelty_score
+            existing.avg_neighbor_similarity = opp.avg_neighbor_similarity
+            existing.nearest_cluster_label = opp.nearest_cluster_label
+            existing.nearest_cluster_distance = opp.nearest_cluster_distance
+            existing.nearest_patent_ids = opp.nearest_patents
+            existing.nearest_patent_titles = opp.nearest_patent_titles
+            existing.is_whitespace = opp.is_whitespace
+            existing.created_at = datetime.now(timezone.utc)
+            continue
+
         record = WhitespaceOpportunityRecord(
             id=opp.opportunity_id,
             session_id=session_id,
@@ -163,16 +184,20 @@ async def get_whitespace_opportunities(
     session_id: str,
     min_novelty_score: float = 0.0,
 ) -> list[WhitespaceOpportunityRecord]:
-    """Retrieve white-space opportunities for a session."""
+    """Retrieve white-space opportunities, only the newest one per claim."""
     result = await db.execute(
         select(WhitespaceOpportunityRecord)
         .where(
             WhitespaceOpportunityRecord.session_id == session_id,
-            WhitespaceOpportunityRecord.novelty_score >= min_novelty_score,
         )
-        .order_by(WhitespaceOpportunityRecord.novelty_score.desc())
+        .order_by(WhitespaceOpportunityRecord.created_at)
     )
-    return list(result.scalars().all())
+    newest = {o.claim_text: o for o in result.scalars().all()}
+    return sorted(
+        (o for o in newest.values() if (o.novelty_score or 0.0) >= min_novelty_score),
+        key=lambda o: o.novelty_score or 0.0,
+        reverse=True,
+    )
 
 
 async def update_whitespace_assessment(

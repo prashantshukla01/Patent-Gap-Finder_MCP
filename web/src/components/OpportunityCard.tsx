@@ -7,13 +7,13 @@ interface Props {
 }
 
 function noveltyColor(score: number): string {
-  if (score >= 0.75) return "text-green-400"
+  if (score >= 0.6) return "text-green-400"
   if (score >= 0.5) return "text-amber-400"
   return "text-red-400"
 }
 
 function noveltyBg(score: number): string {
-  if (score >= 0.75) return "bg-green-500/10 border-green-500/20"
+  if (score >= 0.6) return "bg-green-500/10 border-green-500/20"
   if (score >= 0.5) return "bg-amber-500/10 border-amber-500/20"
   return "bg-red-500/10 border-red-500/20"
 }
@@ -64,7 +64,7 @@ export function OpportunityCard({ opportunity: opp }: Props) {
         <div className="h-2 w-full rounded-full bg-gray-800 overflow-hidden">
           <div
             className={`h-full rounded-full transition-all duration-700 ${
-              opp.novelty_score >= 0.75
+              opp.novelty_score >= 0.6
                 ? "bg-gradient-to-r from-green-500 to-emerald-400"
                 : opp.novelty_score >= 0.5
                   ? "bg-gradient-to-r from-amber-500 to-yellow-400"

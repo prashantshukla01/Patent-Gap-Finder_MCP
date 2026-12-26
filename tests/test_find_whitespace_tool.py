@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 
+from models.landscape import LANDSCAPE_VERSION
+
 
 def _fake_db_session(mock_session=None):
     if mock_session is None:
@@ -74,7 +76,7 @@ class TestFindWhitespaceTool:
         job.n_clusters = 3
         job.noise_patent_count = 2
         job.embedding_model = "all-MiniLM-L6-v2"
-        job.hdbscan_params = {}
+        job.hdbscan_params = {"version": LANDSCAPE_VERSION, "assignments": {"id-1": 0}}
         job.cluster_records = []
         job.id = "job-1"
         mock_latest_job.return_value = job
@@ -96,14 +98,13 @@ class TestFindWhitespaceTool:
 
     @patch("clustering.whitespace_detector.detect_whitespace", new_callable=AsyncMock)
     @patch("clustering.hdbscan_clusterer.compute_centroids")
-    @patch("embeddings.qdrant_store.get_all_session_embeddings", new_callable=AsyncMock)
-    @patch("db.repositories.patent_repo.get_patents_for_session", new_callable=AsyncMock)
+    @patch("embeddings.qdrant_store.get_embeddings", new_callable=AsyncMock)
     @patch("db.repositories.landscape_repo.create_whitespace_opportunities", new_callable=AsyncMock)
     @patch("db.repositories.landscape_repo.get_latest_landscape_job", new_callable=AsyncMock)
     @patch("db.connection.get_db_session")
     async def test_top_opportunity_count(
         self, mock_db, mock_latest_job, mock_create_opp,
-        mock_get_patents, mock_get_emb, mock_centroids, mock_detect
+        mock_get_emb, mock_centroids, mock_detect
     ):
         from tools.find_whitespace import find_whitespace
         from models.landscape import WhitespaceOpportunity
@@ -122,7 +123,7 @@ class TestFindWhitespaceTool:
         job.n_clusters = 3
         job.noise_patent_count = 2
         job.embedding_model = "all-MiniLM-L6-v2"
-        job.hdbscan_params = {}
+        job.hdbscan_params = {"version": LANDSCAPE_VERSION, "assignments": {"id-1": 0}}
         job.cluster_records = []
         job.id = "job-1"
         mock_latest_job.return_value = job
@@ -147,7 +148,6 @@ class TestFindWhitespaceTool:
         mock_get_emb.return_value = (
             ["id-1"], np.random.rand(1, 384).astype(np.float32)
         )
-        mock_get_patents.return_value = [MagicMock(id="id-1", cluster_id=0)]
         mock_centroids.return_value = {0: np.zeros(384, dtype=np.float32)}
 
         mock_detect.return_value = [
@@ -168,3 +168,17 @@ class TestFindWhitespaceTool:
         assert result["top_opportunities"] == 1
         assert len(result["whitespace_opportunities"]) == 1
         mock_create_opp.assert_called_once()
+
+    @patch("db.repositories.landscape_repo.get_latest_landscape_job", new_callable=AsyncMock)
+    @patch("db.connection.get_db_session")
+    async def test_outdated_landscape_must_be_rebuilt(self, mock_db, mock_latest_job):
+        from tools.find_whitespace import find_whitespace
+
+        mock_session_db = AsyncMock()
+        mock_db.side_effect = _fake_db_session(mock_session_db)
+        mock_session_db.execute.return_value = MagicMock()
+        mock_latest_job.return_value = MagicMock(
+            status="complete", hdbscan_params={"min_cluster_size": 3}
+        )
+        result = await find_whitespace("12345678-1234-1234-1234-123456789abc")
+        assert result["error"] == "LANDSCAPE_OUTDATED"

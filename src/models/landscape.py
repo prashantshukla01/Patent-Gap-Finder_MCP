@@ -8,6 +8,14 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 
+# Raise this when a change to embedding or clustering makes stored landscapes
+# out of date. They are then rebuilt the next time map_landscape is called.
+LANDSCAPE_VERSION = 2
+
+# Novelty score from which an opportunity is counted as "high novelty"
+HIGH_NOVELTY_SCORE = 0.6
+
+
 class ClusterInfo(BaseModel):
     """Information about a single patent cluster."""
 
@@ -40,6 +48,8 @@ class WhitespaceOpportunity(BaseModel):
     claim_text: str
     claim_type: str = "method"
     novelty_score: float = 0.0
+    closest_similarity: float = 0.0
+    weak_evidence: bool = False
     avg_neighbor_similarity: float = 0.0
     nearest_cluster_label: str = ""
     nearest_cluster_distance: float = 0.0

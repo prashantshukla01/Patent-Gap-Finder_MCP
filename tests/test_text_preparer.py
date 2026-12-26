@@ -1,4 +1,4 @@
-"""Tests for text_preparer — cleaning, prefixing, truncation."""
+"""Tests for text_preparer — cleaning, truncation."""
 
 from __future__ import annotations
 
@@ -38,10 +38,10 @@ class TestCleanText:
 
 
 class TestPreparePatentText:
-    def test_prepends_prefix(self):
+    def test_adds_no_prefix(self):
         patent = SimpleNamespace(title="My Patent", abstract="Describes a method")
         result = prepare_patent_text(patent)
-        assert result.startswith("patent abstract:")
+        assert result == "My Patent. Describes a method"
 
     def test_combines_title_and_abstract(self):
         patent = SimpleNamespace(title="Title", abstract="Abstract text")
@@ -50,11 +50,9 @@ class TestPreparePatentText:
         assert "Abstract text" in result
 
     def test_truncates_long_text(self):
-        patent = SimpleNamespace(title="T", abstract="A" * 1000)
+        patent = SimpleNamespace(title="T", abstract="A" * 5000)
         result = prepare_patent_text(patent)
-        # Prefix + space + truncated text
-        content_after_prefix = result[len("patent abstract: "):]
-        assert len(content_after_prefix) <= MAX_TEXT_LENGTH
+        assert len(result) <= MAX_TEXT_LENGTH
 
     def test_handles_missing_abstract(self):
         patent = SimpleNamespace(title="Title Only", abstract=None)
@@ -63,10 +61,10 @@ class TestPreparePatentText:
 
 
 class TestPrepareClaimText:
-    def test_prepends_prefix(self):
+    def test_adds_no_prefix(self):
         claim = SimpleNamespace(claim_text="A novel method for training")
         result = prepare_claim_text(claim)
-        assert result.startswith("research claim:")
+        assert result == "A novel method for training"
 
     def test_includes_claim_text(self):
         claim = SimpleNamespace(claim_text="Method for neural network optimization")
@@ -82,7 +80,7 @@ class TestBatch:
         ]
         results = batch_prepare_patents(patents)
         assert len(results) == 2
-        assert all(r.startswith("patent abstract:") for r in results)
+        assert results == ["P1. A1", "P2. A2"]
 
     def test_batch_prepare_claims(self):
         claims = [
@@ -91,4 +89,4 @@ class TestBatch:
         ]
         results = batch_prepare_claims(claims)
         assert len(results) == 2
-        assert all(r.startswith("research claim:") for r in results)
+        assert results == ["Claim 1", "Claim 2"]

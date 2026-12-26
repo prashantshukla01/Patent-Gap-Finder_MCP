@@ -38,6 +38,7 @@ from reportlab.platypus import (
 )
 
 from drafting.claim_formatter import format_claim_set, validate_claim_set
+from models.landscape import HIGH_NOVELTY_SCORE
 from models.drafts import DraftedClaim
 
 logger = logging.getLogger(__name__)
@@ -311,7 +312,7 @@ def _build_executive_summary(
         ["Patents analyzed", str(patent_count)],
         ["Patent clusters identified", str(cluster_count)],
         ["Whitespace opportunities found", str(opportunity_count)],
-        ["High-novelty opportunities (≥0.75)", str(top_opp_count)],
+        [f"High-novelty opportunities (≥{HIGH_NOVELTY_SCORE})", str(top_opp_count)],
         ["IPC classification", ipc_text],
         ["Search coverage", "USPTO + EPO + Google Patents"],
     ]
@@ -537,8 +538,8 @@ def _build_methodology_page(story: list, styles: dict) -> None:
     ))
     story.append(Paragraph(
         "Finally, the extracted claims are compared against the patent landscape using "
-        "vector similarity and Gemini AI novelty assessment. Claims that fall in regions "
-        "with low patent density are flagged as white-space opportunities. For each "
+        "vector similarity and Gemini AI novelty assessment. Claims without "
+        "a closely similar patent are flagged as white-space opportunities. For each "
         "opportunity, USPTO-format patent claims are drafted with proper independent "
         "and dependent claim structure.",
         styles["BodyText"],
@@ -704,7 +705,7 @@ async def generate_report(session_id: str) -> bytes:
 
     # Page 2: Executive Summary
     ws_opps = [o for o in opp_list if o.get("is_whitespace")]
-    top_count = sum(1 for o in ws_opps if o.get("novelty_score", 0) >= 0.75)
+    top_count = sum(1 for o in ws_opps if o.get("novelty_score", 0) >= HIGH_NOVELTY_SCORE)
     _build_executive_summary(
         story,
         styles,

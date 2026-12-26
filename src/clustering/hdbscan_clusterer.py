@@ -1,9 +1,9 @@
-"""HDBSCAN wrapper with adaptive parameter selection and centroid computation.
+"""Patent clustering and centroid computation.
 
-Handles the quirks of clustering small patent datasets:
-- Adaptive min_cluster_size based on dataset size
-- Fallback chain when clustering degenerates (all noise / one cluster)
-- Guard against 1D arrays and wrong embedding dimensions
+HDBSCAN works on density, and in 384 dimensions a small set of patents on one
+topic has no dense regions: most patents end up as noise. So the embeddings are
+first reduced to a few dimensions with PCA. If HDBSCAN still finds no groups,
+hierarchical clustering is used instead.
 """
 
 from __future__ import annotations
@@ -16,6 +16,9 @@ import numpy as np
 from embeddings.embedding_engine import EMBEDDING_DIM
 
 logger = logging.getLogger(__name__)
+
+PCA_DIMENSIONS = 10
+MAX_NOISE_RATIO = 0.6
 
 
 def select_hdbscan_params(n_patents: int) -> dict:
@@ -32,11 +35,37 @@ def select_hdbscan_params(n_patents: int) -> dict:
         return {"min_cluster_size": 5, "min_samples": 3}
 
 
+def _reduce_dimensions(embeddings: np.ndarray) -> np.ndarray:
+    """Project onto the main directions of variation, scaled to unit length."""
+    from sklearn.decomposition import PCA
+
+    n_components = min(PCA_DIMENSIONS, len(embeddings) - 1)
+    reduced = PCA(n_components=n_components, random_state=0).fit_transform(embeddings)
+    norms = np.linalg.norm(reduced, axis=1, keepdims=True)
+    return np.ascontiguousarray(reduced / np.where(norms == 0, 1, norms))
+
+
+def _hierarchical_clustering(points: np.ndarray) -> Optional[np.ndarray]:
+    """Try several cluster counts and return the best separated result."""
+    from sklearn.cluster import AgglomerativeClustering
+    from sklearn.metrics import silhouette_score
+
+    best_score, best_labels = -1.0, None
+    for k in range(2, max(2, min(8, len(points) // 3)) + 1):
+        if k >= len(points):
+            break
+        labels = AgglomerativeClustering(n_clusters=k).fit_predict(points)
+        score = silhouette_score(points, labels)
+        if score > best_score:
+            best_score, best_labels = score, labels
+    return best_labels
+
+
 def run_clustering(
     embeddings: np.ndarray,
     params: Optional[dict] = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Run HDBSCAN clustering with adaptive fallback.
+    """Cluster patent embeddings.
 
     Args:
         embeddings: 2D numpy array of shape (n_patents, EMBEDDING_DIM).
@@ -46,7 +75,7 @@ def run_clustering(
         (labels, probabilities, params_used) where:
         - labels: array of cluster IDs (-1 = noise)
         - probabilities: cluster membership confidence
-        - params_used: the HDBSCAN parameters that were used
+        - params_used: the method and parameters that were used
 
     Raises:
         ValueError: If embeddings array has wrong shape/dimension.
@@ -61,63 +90,47 @@ def run_clustering(
 
     import hdbscan
 
-    embeddings_double = np.ascontiguousarray(embeddings, dtype=np.float64)
-    n_patents = embeddings_double.shape[0]
+    from observability.metrics import compute_clustering_metrics
+    from observability.tracer import log_score, trace_span
 
+    n_patents = len(embeddings)
     if params is None:
         params = select_hdbscan_params(n_patents)
 
-    current_params = dict(params)
-    max_retries = 2
-
-    from observability.tracer import trace_span, log_score
-    from observability.metrics import compute_clustering_metrics
-
     with trace_span("HDBSCAN.run_clustering", metadata={"n_patents": n_patents, "initial_params": params}):
-        for attempt in range(max_retries + 1):
-            clusterer = hdbscan.HDBSCAN(
-                min_cluster_size=current_params["min_cluster_size"],
-                min_samples=current_params["min_samples"],
-                metric="euclidean",
-                cluster_selection_method="eom",
-                core_dist_n_jobs=1,
-                algorithm="generic",
-            )
-            labels = clusterer.fit_predict(embeddings_double)
-            probabilities = clusterer.probabilities_
+        points = _reduce_dimensions(embeddings.astype(np.float64))
 
-            n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
-            noise_count = int((labels == -1).sum())
+        clusterer = hdbscan.HDBSCAN(
+            min_cluster_size=params["min_cluster_size"],
+            min_samples=params["min_samples"],
+            metric="euclidean",
+            cluster_selection_method="eom",
+            core_dist_n_jobs=1,
+            algorithm="generic",
+        )
+        labels = clusterer.fit_predict(points)
+        probabilities = clusterer.probabilities_
+        params_used = {"method": "hdbscan", **params}
 
-            logger.info(
-                "HDBSCAN attempt %d: n_clusters=%d noise=%d params=%s",
-                attempt + 1, n_clusters, noise_count, current_params,
-            )
+        n_clusters = len(set(labels) - {-1})
+        noise_ratio = float((labels == -1).mean())
+        logger.info("HDBSCAN: %d clusters, %.0f%% noise", n_clusters, noise_ratio * 100)
 
-            if n_clusters == 0 and attempt < max_retries:
-                # All noise — reduce min_cluster_size
-                current_params["min_cluster_size"] = max(
-                    2, current_params["min_cluster_size"] - 1
-                )
-                logger.warning("All noise — reducing min_cluster_size to %d",
-                               current_params["min_cluster_size"])
-                continue
+        if n_clusters < 2 or noise_ratio > MAX_NOISE_RATIO:
+            fallback = _hierarchical_clustering(points)
+            if fallback is not None:
+                labels, probabilities = fallback, np.ones(n_patents)
+                params_used = {
+                    "method": "hierarchical", "n_clusters": len(set(fallback)),
+                }
+                logger.info("Used hierarchical clustering instead: %s", params_used)
 
-            if n_clusters == 1 and attempt < max_retries:
-                # One cluster — increase min_cluster_size
-                current_params["min_cluster_size"] += 2
-                logger.warning("Single cluster — increasing min_cluster_size to %d",
-                               current_params["min_cluster_size"])
-                continue
-
-            break
-
-        metrics = compute_clustering_metrics(embeddings_double, labels)
-        log_score("silhouette_score", metrics["silhouette_score"], comment="HDBSCAN cluster separation")
+        metrics = compute_clustering_metrics(embeddings, labels)
+        log_score("silhouette_score", metrics["silhouette_score"], comment="Cluster separation")
         log_score("noise_ratio", metrics["noise_ratio"], comment="Percentage of outlier patents")
         log_score("cluster_count", metrics["cluster_count"], comment="Total thematic clusters")
 
-        return labels, probabilities, current_params
+        return labels, probabilities, params_used
 
 
 def compute_centroids(
