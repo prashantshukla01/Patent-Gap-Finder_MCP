@@ -678,7 +678,9 @@ def main() -> None:
         import uvicorn
 
         middlewares = _get_middleware()
-        app = mcp.streamable_http_app()
+        # Every tool call is self-contained (state lives in the database), so no
+        # MCP session is needed. This lets the web UI make plain JSON requests.
+        app = mcp.http_app(stateless_http=True, json_response=True)
         for mw in middlewares:
             app.add_middleware(mw.cls, **mw.kwargs)
 

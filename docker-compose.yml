@@ -1,8 +1,11 @@
+# POSTGRES_PASSWORD must be set in .env (never write it in this file).
+# If it contains characters such as @ : / or %, also set
+# POSTGRES_PASSWORD_URLENCODED to the same password, URL-encoded.
 services:
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-password}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
       POSTGRES_DB: patent_gap_finder
     ports:
       - "5432:5432"
@@ -42,7 +45,7 @@ services:
     build: .
     command: celery -A workers.celery_app worker --loglevel=info --concurrency=2
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:%40Blackbuck08@postgres:5432/patent_gap_finder
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD}}@postgres:5432/patent_gap_finder
       - REDIS_URL=redis://redis:6379/0
       - QDRANT_URL=http://qdrant:6333
     depends_on:
@@ -52,6 +55,9 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+    env_file: .env
+    healthcheck:
+      disable: true  # the image's health check is for the web server
 
   mcp_server:
     build: .
@@ -60,7 +66,7 @@ services:
       - "8000:8000"
     environment:
       - MCP_TRANSPORT=streamable-http
-      - DATABASE_URL=postgresql+asyncpg://postgres:%40Blackbuck08@postgres:5432/patent_gap_finder
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD}}@postgres:5432/patent_gap_finder
       - REDIS_URL=redis://redis:6379/0
       - QDRANT_URL=http://qdrant:6333
     depends_on:
