@@ -452,7 +452,6 @@ Patent-Gap-Finder/
 ├── docker-compose.yml              # Local dev: Postgres, Redis, Qdrant
 ├── docker-compose.prod.yml         # Production compose override
 ├── Dockerfile                      # MCP server container
-├── Dockerfile.worker               # Celery worker container
 ├── railway.toml                    # Railway deployment config
 ├── alembic.ini                     # DB migration config
 ├── README.md

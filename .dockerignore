@@ -1,0 +1,11 @@
+# Keep the build context small and keep secrets out of it
+.git
+.env
+.env.*
+.venv
+**/__pycache__
+**/node_modules
+**/.next
+web
+tests
+*.db

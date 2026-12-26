@@ -78,7 +78,6 @@ Patent-MCP/
 ├── docker-compose.yml                # Local dev (Postgres, Redis, Qdrant)
 ├── docker-compose.prod.yml           # Production
 ├── Dockerfile                        # MCP server image
-├── Dockerfile.worker                 # Celery worker image
 ├── railway.toml                      # Railway deployment config
 │
 ├── src/

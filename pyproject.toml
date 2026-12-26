@@ -30,7 +30,6 @@ dependencies = [
     "hdbscan>=0.8.33",
     "qdrant-client>=1.9",
     "numpy>=1.26",
-    "scipy>=1.13",
     # Phase 5
     "reportlab>=4.0",
     "starlette>=0.37",
@@ -73,6 +72,16 @@ packages = [
     "src/utils",
     "src/workers",
 ]
+
+# On Linux (Docker), use the CPU-only PyTorch build. The default PyPI build
+# pulls in over 2 GB of NVIDIA/CUDA packages that this app does not use.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

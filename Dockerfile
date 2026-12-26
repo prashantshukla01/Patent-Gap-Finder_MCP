@@ -15,20 +15,18 @@ RUN apt-get update && apt-get install -y \
 RUN pip install --no-cache-dir uv
 
 # Copy dependency files first for layer caching
-COPY pyproject.toml uv.lock* ./
-COPY README.md ./
+COPY pyproject.toml uv.lock ./
 
-# Install production dependencies only
-RUN uv sync --frozen --no-dev 2>/dev/null || uv sync --no-dev
+# Install production dependencies only, exactly as locked.
+# The app itself runs from src/ via PYTHONPATH, so it is not installed here.
+RUN uv sync --frozen --no-dev --no-install-project
 
 # ── Stage 2: Runtime ─────────────────────────────────────────────────
 FROM python:3.11-slim AS runtime
 WORKDIR /app
 
-# System dependencies for PyMuPDF + asyncpg + ReportLab
+# curl is used by the health check. The Python wheels bundle their own libraries.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libglib2.0-0 \
-    libgl1 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -36,15 +34,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN adduser --disabled-password --gecos "" appuser
 
 # Copy virtual environment from builder
-COPY --from=builder /app/.venv /app/.venv
+# (set ownership while copying: a later "chown -R" would store it all twice)
+COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 
 # Copy application source
-COPY src/ src/
-COPY scripts/ scripts/
-COPY alembic.ini .
+COPY --chown=appuser:appuser src/ src/
+COPY --chown=appuser:appuser --chmod=755 scripts/ scripts/
+COPY --chown=appuser:appuser alembic.ini .
 
-# Set ownership and permissions
-RUN chmod +x /app/scripts/*.sh && chown -R appuser:appuser /app
+# Let the app write to /app itself (SQLite fallback file)
+RUN chown appuser:appuser /app
 USER appuser
 
 # Environment
