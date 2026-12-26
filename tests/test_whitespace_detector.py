@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 from clustering.whitespace_detector import (
-    CLUSTER_DISTANCE_THRESHOLD,
-    WHITESPACE_THRESHOLD,
+    compute_novelty_score,
+    detect_whitespace,
     find_nearest_centroid,
 )
 from models.landscape import ClusterInfo, LandscapeMap
@@ -64,105 +64,53 @@ class TestFindNearestCentroid:
         assert dist == 999.0
 
 
+class TestNoveltyScore:
+    @pytest.mark.parametrize("similarity, expected", [
+        (1.0, 0.0), (0.85, 0.0), (0.525, 0.5), (0.20, 1.0), (-0.1, 1.0),
+    ])
+    def test_scale(self, similarity, expected):
+        assert compute_novelty_score(similarity) == expected
+
+
+@patch("clustering.whitespace_detector.qdrant_store")
+@patch("clustering.whitespace_detector.encode_single", new_callable=AsyncMock)
 class TestDetectWhitespace:
-    @patch("clustering.whitespace_detector.qdrant_store")
-    @patch("clustering.whitespace_detector.encode_single")
-    async def test_whitespace_detected(self, mock_encode, mock_qdrant):
-        """Claim with low similarity and high distance → is_whitespace=True."""
-        from clustering.whitespace_detector import detect_whitespace
-
-        claim_emb = np.array([1.0] + [0.0] * 383, dtype=np.float32)
-        mock_encode.return_value = claim_emb
-
-        # Low similarity neighbors
+    async def _detect(self, mock_encode, mock_qdrant, scores, confidence=0.8):
+        mock_encode.return_value = np.array([1.0] + [0.0] * 383, dtype=np.float32)
         mock_qdrant.search_similar = AsyncMock(return_value=[
-            _make_scored_point("US-1", "Patent 1", 0.3),
-            _make_scored_point("US-2", "Patent 2", 0.4),
+            _make_scored_point(f"US-{i}", f"Patent {i}", score)
+            for i, score in enumerate(scores)
         ])
-
-        landscape = _make_landscape()
-        claims = [_make_claim(confidence=0.8)]
-
-        # Centroid far away → high distance
-        centroids = {
-            0: np.array([10.0] + [0.0] * 383, dtype=np.float32),
-            1: np.array([20.0] + [0.0] * 383, dtype=np.float32),
-        }
-
-        db = AsyncMock()
-        result = await detect_whitespace(
-            "sess-1", landscape, claims, centroids, db
+        centroids = {0: np.zeros(384), 1: np.array([0.9] + [0.0] * 383)}
+        [result] = await detect_whitespace(
+            "sess-1", _make_landscape(), [_make_claim(confidence=confidence)],
+            centroids, ["id-1"],
         )
+        return result
 
-        assert len(result) == 1
-        assert result[0].is_whitespace is True
-        assert result[0].avg_neighbor_similarity == 0.35  # (0.3+0.4)/2
+    async def test_no_similar_patent_is_whitespace(self, mock_encode, mock_qdrant):
+        result = await self._detect(mock_encode, mock_qdrant, [0.4, 0.35])
+        assert result.is_whitespace is True
+        assert result.weak_evidence is False
+        assert result.novelty_score == pytest.approx(0.6923, abs=1e-4)
+        assert result.nearest_cluster_label == "image recognition"
+        assert result.nearest_patents == ["US-0", "US-1"]
 
-    @patch("clustering.whitespace_detector.qdrant_store")
-    @patch("clustering.whitespace_detector.encode_single")
-    async def test_high_similarity_not_whitespace(self, mock_encode, mock_qdrant):
-        """Claim with high similarity → is_whitespace=False."""
-        from clustering.whitespace_detector import detect_whitespace
+    async def test_one_close_patent_is_enough(self, mock_encode, mock_qdrant):
+        """The other patents must not average it away."""
+        result = await self._detect(mock_encode, mock_qdrant, [0.9] + [0.1] * 9)
+        assert result.novelty_score == 0.0
+        assert result.is_whitespace is False
 
-        claim_emb = np.array([1.0] + [0.0] * 383, dtype=np.float32)
-        mock_encode.return_value = claim_emb
+    async def test_extraction_confidence_does_not_matter(self, mock_encode, mock_qdrant):
+        low = await self._detect(mock_encode, mock_qdrant, [0.4], confidence=0.1)
+        high = await self._detect(mock_encode, mock_qdrant, [0.4], confidence=1.0)
+        assert low.novelty_score == high.novelty_score
 
-        mock_qdrant.search_similar = AsyncMock(return_value=[
-            _make_scored_point("US-1", "Patent 1", 0.85),
-            _make_scored_point("US-2", "Patent 2", 0.9),
-        ])
+    async def test_off_topic_landscape_is_flagged(self, mock_encode, mock_qdrant):
+        result = await self._detect(mock_encode, mock_qdrant, [0.2, 0.1])
+        assert result.weak_evidence is True
 
-        landscape = _make_landscape()
-        claims = [_make_claim()]
-        centroids = {0: np.array([1.1] + [0.0] * 383, dtype=np.float32)}
-
-        db = AsyncMock()
-        result = await detect_whitespace("sess-1", landscape, claims, centroids, db)
-
-        assert len(result) == 1
-        assert result[0].is_whitespace is False
-
-    @patch("clustering.whitespace_detector.qdrant_store")
-    @patch("clustering.whitespace_detector.encode_single")
-    async def test_close_to_cluster_not_whitespace(self, mock_encode, mock_qdrant):
-        """Claim close to cluster centroid → not whitespace even if low similarity."""
-        from clustering.whitespace_detector import detect_whitespace
-
-        claim_emb = np.array([1.0] + [0.0] * 383, dtype=np.float32)
-        mock_encode.return_value = claim_emb
-
-        mock_qdrant.search_similar = AsyncMock(return_value=[
-            _make_scored_point("US-1", "P1", 0.4),
-        ])
-
-        landscape = _make_landscape()
-        claims = [_make_claim()]
-        centroids = {0: np.array([1.01] + [0.0] * 383, dtype=np.float32)}
-
-        db = AsyncMock()
-        result = await detect_whitespace("sess-1", landscape, claims, centroids, db)
-
-        assert result[0].is_whitespace is False
-
-    @patch("clustering.whitespace_detector.qdrant_store")
-    @patch("clustering.whitespace_detector.encode_single")
-    async def test_novelty_score_clamped(self, mock_encode, mock_qdrant):
-        """Novelty score = (1 - avg_sim) * confidence, clamped to [0, 1]."""
-        from clustering.whitespace_detector import detect_whitespace
-
-        claim_emb = np.zeros(384, dtype=np.float32)
-        mock_encode.return_value = claim_emb
-        mock_qdrant.search_similar = AsyncMock(return_value=[
-            _make_scored_point("US-1", "P", 0.2),
-        ])
-
-        landscape = _make_landscape()
-        claims = [_make_claim(confidence=0.9)]
-        centroids = {0: np.array([10.0] + [0.0] * 383, dtype=np.float32)}
-
-        db = AsyncMock()
-        result = await detect_whitespace("sess-1", landscape, claims, centroids, db)
-
-        expected = round((1.0 - 0.2) * 0.9, 4)
-        assert result[0].novelty_score == expected
-        assert 0.0 <= result[0].novelty_score <= 1.0
+    async def test_nothing_to_compare_is_an_error(self, mock_encode, mock_qdrant):
+        with pytest.raises(ValueError, match="no patents"):
+            await self._detect(mock_encode, mock_qdrant, [])

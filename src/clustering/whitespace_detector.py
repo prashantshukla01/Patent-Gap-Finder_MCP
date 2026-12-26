@@ -9,10 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from typing import Optional
 
 import numpy as np
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from embeddings import qdrant_store
 from embeddings.embedding_engine import encode_single
@@ -25,9 +23,29 @@ from models.landscape import (
 
 logger = logging.getLogger(__name__)
 
-WHITESPACE_THRESHOLD = float(os.environ.get("WHITESPACE_THRESHOLD", "0.65"))
-CLUSTER_DISTANCE_THRESHOLD = 0.40
+# Scale for the novelty score, measured with this embedding model on 892 patents
+# in 10 fields. The closest patent had a similarity of about 0.77 when the
+# invention itself was in the landscape, 0.57 when only related patents were,
+# and 0.20 when the landscape was about another field.
+SAME_INVENTION_SIMILARITY = 0.85
+UNRELATED_SIMILARITY = 0.20
+
+# Below this, the search probably missed the topic
+WEAK_EVIDENCE_SIMILARITY = 0.30
+
+NOVELTY_THRESHOLD = float(os.environ.get("NOVELTY_THRESHOLD", "0.5"))
 K_NEAREST = int(os.environ.get("K_NEAREST_PATENTS", "10"))
+
+
+def compute_novelty_score(closest_similarity: float) -> float:
+    """Score how far a claim is from the closest patent, from 0.0 to 1.0.
+
+    Only the closest patent counts: one patent describing the same thing is
+    enough to make a claim not novel, however different the others are.
+    """
+    scale = SAME_INVENTION_SIMILARITY - UNRELATED_SIMILARITY
+    score = (SAME_INVENTION_SIMILARITY - closest_similarity) / scale
+    return round(min(max(score, 0.0), 1.0), 4)
 
 
 def find_nearest_centroid(
@@ -63,28 +81,22 @@ async def detect_whitespace(
     landscape: LandscapeMap,
     claims: list,
     centroids: dict[int, np.ndarray],
-    db: AsyncSession,
+    patent_db_ids: list[str],
 ) -> list[WhitespaceOpportunity]:
     """Detect white-space opportunities by comparing claims vs landscape.
 
-    For each claim:
-    1. Embed the claim
-    2. Search Qdrant for K nearest patent neighbors
-    3. Compute average similarity
-    4. Find nearest cluster centroid
-    5. Determine if white-space (below both thresholds)
-    6. Compute novelty score
-    7. Call Gemini for assessment (only for white-space claims)
+    For each claim, find the closest patents, score the claim's novelty by the
+    closest one, and find the nearest cluster.
 
     Args:
         session_id: UUID of the session.
         landscape: The built LandscapeMap.
         claims: List of ExtractedClaim ORM objects.
-        centroids: Cluster centroids from HDBSCAN.
-        db: Async DB session.
+        centroids: Cluster centroids.
+        patent_db_ids: Patents to compare against.
 
     Returns:
-        List of WhitespaceOpportunity sorted by novelty_score desc.
+        One WhitespaceOpportunity per claim, sorted by novelty_score desc.
     """
     cluster_label_map = {c.cluster_id: c.label for c in landscape.clusters}
     opportunities: list[WhitespaceOpportunity] = []
@@ -92,42 +104,29 @@ async def detect_whitespace(
     for claim in claims:
         claim_text = getattr(claim, "claim_text", "")
         claim_type = getattr(claim, "claim_type", "method")
-        confidence = getattr(claim, "confidence", 0.5)
-        claim_id = getattr(claim, "id", None)
-
         # Step 1 — Embed
         prepared = prepare_claim_text(claim)
         claim_embedding = await encode_single(prepared)
 
         # Step 2 — Search neighbors
         neighbors = await qdrant_store.search_similar(
-            claim_embedding, session_id=session_id,
-            k=K_NEAREST, score_threshold=0.2,
+            claim_embedding, patent_db_ids, k=K_NEAREST,
         )
-
-        # Step 3 — Average similarity
         if not neighbors:
-            avg_similarity = 0.0
-        else:
-            avg_similarity = sum(n.score for n in neighbors) / len(neighbors)
+            raise ValueError("There are no patents to compare the claims with")
+
+        # Step 3 — Similarity and novelty
+        closest_similarity = max(n.score for n in neighbors)
+        avg_similarity = sum(n.score for n in neighbors) / len(neighbors)
+        novelty_score = compute_novelty_score(closest_similarity)
 
         # Step 4 — Nearest centroid
         nearest_cid, nearest_dist = find_nearest_centroid(
             claim_embedding, centroids
         )
-        nearest_label = cluster_label_map.get(nearest_cid, "unknown")
+        nearest_label = cluster_label_map.get(nearest_cid, "none")
 
-        # Step 5 — White-space check
-        is_whitespace = (
-            avg_similarity < WHITESPACE_THRESHOLD
-            and nearest_dist > CLUSTER_DISTANCE_THRESHOLD
-        )
-
-        # Step 6 — Novelty score
-        novelty_score = (1.0 - avg_similarity) * confidence
-        novelty_score = min(max(novelty_score, 0.0), 1.0)
-
-        # Step 7 — Nearest patents
+        # Step 5 — Nearest patents
         nearest_patent_ids = [
             n.payload.get("patent_id", "") for n in neighbors[:3]
         ]
@@ -146,7 +145,9 @@ async def detect_whitespace(
             opportunity_id=str(uuid.uuid4()),
             claim_text=claim_text,
             claim_type=claim_type,
-            novelty_score=round(novelty_score, 4),
+            novelty_score=novelty_score,
+            closest_similarity=round(closest_similarity, 4),
+            weak_evidence=closest_similarity < WEAK_EVIDENCE_SIMILARITY,
             avg_neighbor_similarity=round(avg_similarity, 4),
             nearest_cluster_label=nearest_label,
             nearest_cluster_distance=round(nearest_dist, 4),
@@ -156,12 +157,11 @@ async def detect_whitespace(
             gemini_confidence=gemini_confidence,
             ipc_whitespace_codes=ipc_codes,
             recommended_claim_scope=recommended_scope,
-            is_whitespace=is_whitespace,
+            is_whitespace=novelty_score >= NOVELTY_THRESHOLD,
         )
         opportunities.append(opportunity)
 
     from observability.tracer import trace_span, log_score
-    from observability.metrics import compute_whitespace_metrics
 
     with trace_span("WhitespaceDetector.detect_whitespace", metadata={"claims_count": len(claims), "session_id": session_id}):
         # Sort by novelty score descending
