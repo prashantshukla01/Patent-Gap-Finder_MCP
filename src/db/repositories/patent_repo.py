@@ -25,8 +25,8 @@ async def upsert_patents(
 ) -> tuple[int, int]:
     """Bulk upsert patents. Returns (inserted_count, skipped_count).
 
-    Uses INSERT ... ON CONFLICT (patent_id) DO NOTHING to skip
-    existing patents.
+    Existing patents are skipped, except that a record saved earlier without
+    any title or abstract is filled in from the new data.
     """
     if not patents:
         return 0, 0
@@ -42,6 +42,13 @@ async def upsert_patents(
         existing = result.scalars().first()
 
         if existing:
+            if not (existing.title or existing.abstract):
+                existing.title = patent.title
+                existing.abstract = patent.abstract
+                existing.publication_date = patent.publication_date
+                existing.assignee = patent.assignee
+                existing.inventors = patent.inventors
+                existing.ipc_codes = patent.ipc_codes
             skipped += 1
             continue
 

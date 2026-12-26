@@ -58,6 +58,26 @@ def _update_job_status_sync(job_id: str, status: str, error: str = None) -> None
         logger.error("Failed to update job %s status to %s: %s", job_id, status, e)
 
 
+async def _search_and_close(**kwargs):
+    """Run one search, then close its database and Redis connections.
+
+    Connections belong to the event loop that opened them, and every task gets
+    a new loop. Keeping them would make the next task in this process fail.
+    """
+    from cache.redis_client import get_redis_client
+    from db.connection import close_db
+    from search.search_coordinator import coordinate_search
+
+    try:
+        return await coordinate_search(**kwargs)
+    finally:
+        for close in (get_redis_client().close, close_db):
+            try:
+                await close()
+            except Exception as e:
+                logger.warning("Cleanup after search failed: %s", e)
+
+
 @celery_app.task(
     bind=True,
     name="search_prior_art_task",
@@ -99,10 +119,8 @@ def run_patent_search(
         asyncio.set_event_loop(loop)
 
         try:
-            from search.search_coordinator import coordinate_search
-
             result = loop.run_until_complete(
-                coordinate_search(
+                _search_and_close(
                     keywords=keywords,
                     ipc_codes=ipc_codes,
                     session_id=session_id,

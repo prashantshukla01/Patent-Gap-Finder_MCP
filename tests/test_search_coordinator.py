@@ -195,3 +195,40 @@ class TestCoordinateSearch:
         )
 
         mock_serpapi.search.assert_not_called()
+
+    @patch("search.search_coordinator.serpapi_mod")
+    @patch("search.search_coordinator.epo_mod")
+    @patch("search.search_coordinator.uspto_mod")
+    async def test_save_failure_is_not_hidden(
+        self, mock_uspto, mock_epo, mock_serpapi, mock_redis, mock_persist
+    ):
+        """Patents found but not saved must not count as a completed search."""
+        from search.search_coordinator import coordinate_search
+
+        mock_redis.get_cached.return_value = None
+        mock_uspto.search = AsyncMock(return_value=[_make_patent("1")])
+        mock_epo.get_epo_client.return_value.search = AsyncMock(return_value=[])
+        mock_serpapi.is_available.return_value = False
+        mock_persist.side_effect = RuntimeError("could not save")
+
+        with pytest.raises(RuntimeError, match="could not save"):
+            await coordinate_search(["neural"], ["G06N"], "sess-1", "job-1")
+
+    @patch("search.search_coordinator.serpapi_mod")
+    @patch("search.search_coordinator.epo_mod")
+    @patch("search.search_coordinator.uspto_mod")
+    async def test_failed_sources_are_not_reported_as_no_results(
+        self, mock_uspto, mock_epo, mock_serpapi, mock_redis, mock_persist
+    ):
+        from search.search_coordinator import SearchFailedError, coordinate_search
+
+        mock_redis.get_cached.return_value = None
+        mock_uspto.search = AsyncMock(return_value=[])
+        mock_epo.get_epo_client.return_value.search = AsyncMock(
+            side_effect=Exception("EPO down")
+        )
+        mock_serpapi.is_available.return_value = False
+
+        with pytest.raises(SearchFailedError, match="epo"):
+            await coordinate_search(["neural"], ["G06N"], "sess-1", "job-1")
+        mock_persist.assert_not_called()

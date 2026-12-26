@@ -7,12 +7,25 @@ returns immediately with a job_id for polling.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from db.connection import get_db_session
 from db.repositories import job_repo, session_repo
 
 logger = logging.getLogger(__name__)
+
+# A search takes under a minute, and the worker stops one after 6 minutes. A job
+# still unfinished after this long was lost (for example, the worker was not
+# running), and must not block new searches for the paper.
+STALE_JOB_AGE = timedelta(minutes=30)
+
+
+def _is_stale(job) -> bool:
+    created_at = job.created_at
+    if created_at.tzinfo is None:  # SQLite returns naive datetimes
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - created_at > STALE_JOB_AGE
 
 
 def _is_valid_uuid(value: str) -> bool:
@@ -71,10 +84,15 @@ async def search_prior_art(session_id: str) -> dict:
             existing_job = await job_repo.get_latest_job_for_session(
                 db, session_id
             )
-            if existing_job and existing_job.status == "complete":
+            # (a completed search that saved no patents may be run again)
+            if (
+                existing_job
+                and existing_job.status == "complete"
+                and existing_job.result_count
+            ):
                 if not session.patent_search_complete:
                     session.patent_search_complete = True
-                    session.total_patents_found = existing_job.result_count or 0
+                    session.total_patents_found = existing_job.result_count
                     await db.flush()
                 return {
                     "status": "complete",
@@ -88,7 +106,14 @@ async def search_prior_art(session_id: str) -> dict:
                     "next_step": "Call map_landscape to cluster the patent landscape",
                 }
 
-            if existing_job and existing_job.status in ("pending", "running"):
+            unfinished = existing_job and existing_job.status in ("pending", "running")
+            if unfinished and _is_stale(existing_job):
+                logger.warning("Search job %s never finished, retrying", existing_job.id)
+                await job_repo.update_job_status(
+                    db, existing_job.id, "failed",
+                    error="Search never finished. A new search was started.",
+                )
+            elif unfinished:
                 return {
                     "error": "JOB_ALREADY_EXISTS",
                     "message": (

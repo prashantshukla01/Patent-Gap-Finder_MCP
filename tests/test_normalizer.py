@@ -96,6 +96,11 @@ class TestNormalizeSerpAPI:
         assert patent.source == PatentSource.GOOGLE_PATENTS
         assert patent.inventors == ["John Doe", "Jane Smith"]
 
+    def test_id_matches_other_sources(self):
+        """Otherwise the same patent from EPO is not recognised as a duplicate."""
+        patent = normalize_serpapi({"patent_id": "patent/US10234567B2/en"})
+        assert patent.patent_id == "US-10234567"
+
 
 # ── Deduplication ────────────────────────────────────────────────────
 
