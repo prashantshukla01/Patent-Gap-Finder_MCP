@@ -124,7 +124,8 @@ def normalize_epo(raw: dict) -> Patent:
 
 def normalize_serpapi(raw: dict) -> Patent:
     """Convert a raw SerpAPI Google Patents dict to a unified Patent."""
-    raw_id = raw.get("patent_id", "")
+    # Google Patents IDs look like "patent/US10234567B2/en"
+    raw_id = re.sub(r"^patent/|/[a-z]{2}$", "", raw.get("patent_id", ""))
     if raw_id:
         patent_id = _normalize_patent_number(raw_id)
     else:

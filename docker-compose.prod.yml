@@ -1,11 +1,18 @@
 # Production Docker Compose — Patent Gap Finder
 # All services with proper production settings
+#
+# POSTGRES_PASSWORD must be set in .env (never write it in this file).
+# If it contains characters such as @ : / or %, also set
+# POSTGRES_PASSWORD_URLENCODED to the same password, URL-encoded.
+#
+# REDIS_PASSWORD is optional. Use only letters and digits, because it also goes
+# into REDIS_URL (for example: openssl rand -hex 32).
 
 services:
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
       POSTGRES_DB: patent_gap_finder
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -19,6 +26,8 @@ services:
   redis:
     image: redis:7-alpine
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "${REDIS_PASSWORD:-}"
+    environment:
+      REDISCLI_AUTH: "${REDIS_PASSWORD:-}"  # lets the health check log in
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -40,12 +49,18 @@ services:
   worker:
     build:
       context: .
-      dockerfile: Dockerfile.worker
+      dockerfile: Dockerfile  # same image as mcp_server, so it is stored once
+    command: celery -A workers.celery_app worker --loglevel=info --concurrency=2
+    healthcheck:
+      disable: true  # the image's health check is for the web server
     environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@postgres:5432/patent_gap_finder
-      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD}}@postgres:5432/patent_gap_finder
+      - REDIS_URL=redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
       - QDRANT_URL=http://qdrant:6333
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - EPO_CONSUMER_KEY=${EPO_CONSUMER_KEY:-}
+      - EPO_CONSUMER_SECRET=${EPO_CONSUMER_SECRET:-}
+      - SERPAPI_KEY=${SERPAPI_KEY:-}
+      - LENS_API_KEY=${LENS_API_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -64,12 +79,19 @@ services:
     environment:
       - MCP_TRANSPORT=streamable-http
       - MCP_PORT=8000
-      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD}@postgres:5432/patent_gap_finder
-      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD_URLENCODED:-${POSTGRES_PASSWORD}}@postgres:5432/patent_gap_finder
+      - REDIS_URL=redis://${REDIS_PASSWORD:+:${REDIS_PASSWORD}@}redis:6379/0
       - QDRANT_URL=http://qdrant:6333
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - EPO_CONSUMER_KEY=${EPO_CONSUMER_KEY:-}
+      - EPO_CONSUMER_SECRET=${EPO_CONSUMER_SECRET:-}
+      - SERPAPI_KEY=${SERPAPI_KEY:-}
+      - LENS_API_KEY=${LENS_API_KEY:-}
       - MCP_API_KEY=${MCP_API_KEY}
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-30}
+      # Optional: tracing is off when these are empty
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_BASE_URL=${LANGFUSE_BASE_URL:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     depends_on:
       postgres:
@@ -89,8 +111,9 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NEXT_PUBLIC_MCP_URL=http://mcp_server:8000
-      - NEXT_PUBLIC_API_KEY=${MCP_API_KEY}
+      # Server-side only: never use a NEXT_PUBLIC_ name for the key
+      - MCP_URL=http://mcp_server:8000
+      - MCP_API_KEY=${MCP_API_KEY}
     depends_on:
       - mcp_server
     restart: unless-stopped

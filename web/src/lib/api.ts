@@ -19,9 +19,7 @@ import type {
   MCPError,
 } from "@/lib/types"
 
-const MCP_URL =
-  process.env.NEXT_PUBLIC_MCP_URL ?? "http://localhost:8000"
-const API_KEY = process.env.NEXT_PUBLIC_API_KEY ?? ""
+const PROXY_URL = "/api/proxy"
 
 // ── Helper ─────────────────────────────────────────────────────────
 
@@ -29,18 +27,10 @@ async function mcpFetch<T>(
   toolName: string,
   params: Record<string, unknown> = {},
 ): Promise<T> {
-  const res = await fetch(`${MCP_URL}/mcp`, {
+  const res = await fetch(PROXY_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(API_KEY ? { Authorization: `Bearer ${API_KEY}` } : {}),
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: crypto.randomUUID(),
-      method: "tools/call",
-      params: { name: toolName, arguments: params },
-    }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tool: toolName, params }),
   })
 
   if (!res.ok) {
@@ -89,14 +79,8 @@ export class ApiError extends Error {
 
 // ── Phase 1 — Paper Parsing ────────────────────────────────────────
 
-export async function parsePaper(
-  source: string,
-  extractWithAI: boolean = true,
-) {
-  return mcpFetch<ParsePaperResponse>("parse_paper", {
-    source,
-    extract_with_ai: extractWithAI,
-  })
+export async function parsePaper(source: string) {
+  return mcpFetch<ParsePaperResponse>("parse_paper", { source })
 }
 
 // ── Phase 2 — IPC Classification ──────────────────────────────────
@@ -135,7 +119,7 @@ export async function findWhitespace(
 ) {
   return mcpFetch<FindWhitespaceResponse>("find_whitespace", {
     session_id: sessionId,
-    min_score: minScore,
+    min_novelty_score: minScore,
   })
 }
 
@@ -168,9 +152,7 @@ export async function getSession(sessionId: string) {
 // ── Health ─────────────────────────────────────────────────────────
 
 export async function healthCheck(): Promise<HealthCheckResponse> {
-  const res = await fetch(`${MCP_URL}/health`, {
-    headers: API_KEY ? { Authorization: `Bearer ${API_KEY}` } : {},
-  })
+  const res = await fetch(PROXY_URL)
   return res.json()
 }
 

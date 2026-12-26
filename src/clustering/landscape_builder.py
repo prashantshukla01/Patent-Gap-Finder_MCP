@@ -98,7 +98,15 @@ async def build_landscape(
     from db.repositories import patent_repo
 
     # Step 1 — Load patents
-    patents = await patent_repo.get_patents_for_session(db, session_id)
+    all_patents = await patent_repo.get_patents_for_session(db, session_id)
+
+    # Without a title or abstract there is nothing to compare
+    patents = [p for p in all_patents if p.title or p.abstract]
+    if len(patents) < len(all_patents):
+        logger.warning(
+            "Skipping %d patents that have no title or abstract",
+            len(all_patents) - len(patents),
+        )
 
     if len(patents) < 5:
         raise InsufficientPatentsError(

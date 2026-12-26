@@ -1,5 +1,6 @@
 import type { Metadata } from "next"
 import { Inter } from "next/font/google"
+import Link from "next/link"
 import "./globals.css"
 
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter" })
@@ -29,7 +30,7 @@ export default function RootLayout({
       >
         <header className="sticky top-0 z-50 border-b border-gray-800/60 bg-gray-950/80 backdrop-blur-xl">
           <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-6">
-            <a href="/" className="flex items-center gap-2.5 group">
+            <Link href="/" className="flex items-center gap-2.5 group">
               <div className="h-8 w-8 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center shadow-lg shadow-blue-500/20 group-hover:shadow-blue-500/40 transition-shadow">
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -49,7 +50,7 @@ export default function RootLayout({
               <span className="text-lg font-semibold tracking-tight">
                 Patent Gap Finder
               </span>
-            </a>
+            </Link>
 
             <nav className="flex items-center gap-4">
               <a

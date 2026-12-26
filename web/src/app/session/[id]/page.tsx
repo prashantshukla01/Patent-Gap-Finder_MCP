@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { useParams } from "next/navigation"
 import dynamic from "next/dynamic"
+import Link from "next/link"
 import { getSession } from "@/lib/api"
 import { SessionSummary } from "@/components/SessionSummary"
 import { OpportunityCard } from "@/components/OpportunityCard"
@@ -115,12 +116,12 @@ export default function SessionPage() {
       <div className="flex items-center justify-center min-h-[60vh]">
         <div className="text-center space-y-3">
           <p className="text-red-400 text-sm">{error ?? "Session not found"}</p>
-          <a
+          <Link
             href="/"
             className="text-sm text-blue-400 hover:underline underline-offset-4"
           >
             ← Back to home
-          </a>
+          </Link>
         </div>
       </div>
     )

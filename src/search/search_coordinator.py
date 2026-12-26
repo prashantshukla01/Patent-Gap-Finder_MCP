@@ -28,6 +28,10 @@ from search.normalizer import (
 logger = logging.getLogger(__name__)
 
 
+class SearchFailedError(Exception):
+    """The search could not be carried out, as opposed to finding nothing."""
+
+
 async def coordinate_search(
     keywords: list[str],
     ipc_codes: list[str],
@@ -62,7 +66,9 @@ async def coordinate_search(
     # ── Step 1: Check caches ─────────────────────────────────────────
 
     uspto_key = RedisClient.build_patent_cache_key("uspto", keywords, ipc_codes)
-    epo_key = RedisClient.build_patent_cache_key("epo", keywords, ipc_codes)
+    # Change this name whenever the EPO query or its parsing changes, so that
+    # results cached by the older version are not reused
+    epo_key = RedisClient.build_patent_cache_key("epo-v3", keywords, ipc_codes)
 
     uspto_cached = await redis.get_cached(uspto_key)
     epo_cached = await redis.get_cached(epo_key)
@@ -130,6 +136,10 @@ async def coordinate_search(
     else:
         epo_patents = []
 
+    failed_sources = [
+        name for name, task in tasks.items() if task.result() is None
+    ]
+
     # ── Step 5: Conditional SerpAPI ──────────────────────────────────
 
     serpapi_patents: list[Patent] = []
@@ -146,6 +156,13 @@ async def coordinate_search(
             cache_hits["google_patents"] = False
         except Exception as e:
             logger.warning("SerpAPI search failed: %s", e)
+            failed_sources.append("google_patents")
+
+    # "Nothing found" is only true if the sources could actually be searched
+    if failed_sources and total_so_far + len(serpapi_patents) == 0:
+        raise SearchFailedError(
+            f"No patents found, and these sources failed: {', '.join(failed_sources)}"
+        )
 
     # ── Step 6: Build final result ───────────────────────────────────
 
@@ -163,10 +180,9 @@ async def coordinate_search(
 
     # ── Step 7: Persist to DB ────────────────────────────────────────
 
-    try:
-        await _persist_results(session_id, job_id, result)
-    except Exception as e:
-        logger.error("Failed to persist search results: %s", e)
+    # Let errors through: the callers mark the job as failed. Hiding them would
+    # report a completed search that has no saved patents.
+    await _persist_results(session_id, job_id, result)
 
     logger.info(
         "Search complete: %d patents found (%d deduped) in %.1fs",

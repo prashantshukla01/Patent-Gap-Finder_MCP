@@ -17,13 +17,7 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# Build-time environment variables
-ARG NEXT_PUBLIC_MCP_URL=http://localhost:8000
-ARG NEXT_PUBLIC_API_KEY=
-ENV NEXT_PUBLIC_MCP_URL=$NEXT_PUBLIC_MCP_URL
-ENV NEXT_PUBLIC_API_KEY=$NEXT_PUBLIC_API_KEY
-
-# Enable standalone output for smaller production image
+# MCP_URL and MCP_API_KEY are read at runtime by /api/proxy, not at build time
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
@@ -39,7 +33,6 @@ RUN addgroup --system --gid 1001 nodejs && \
     adduser --system --uid 1001 nextjs
 
 # Copy only what's needed for production
-COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
